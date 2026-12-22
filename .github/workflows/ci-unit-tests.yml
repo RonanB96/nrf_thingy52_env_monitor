@@ -9,6 +9,7 @@ on:
             - "app/include/**"
             - "app/prj.conf"
             - "app/Kconfig*"
+            - "app/west.yml"
             - ".github/workflows/ci-unit-tests.yml"
     pull_request:
         branches: [main, develop]
@@ -18,6 +19,7 @@ on:
             - "app/include/**"
             - "app/prj.conf"
             - "app/Kconfig*"
+            - "app/west.yml"
             - ".github/workflows/ci-unit-tests.yml"
 
 concurrency:
@@ -70,6 +72,16 @@ jobs:
               run: |
                   west config build.cmake-args "" || true
                   west update --fetch smart --narrow --fetch-opt=--depth=1
+
+            - name: Generate btsig codecs
+              run: |
+                  python -m pip install --upgrade pip
+                  (
+                    cd modules/lib/bluetooth-sig-python
+                    pip install --group tools
+                    python -m tools.gss_ir.generate tools/gss_ir/characteristics.json
+                    python -m tools.gss_ir.emit_cpp tools/gss_ir/characteristics.json
+                  )
 
             - name: Run unit tests (Twister)
               run: |
