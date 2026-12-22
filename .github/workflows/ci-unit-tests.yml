@@ -2,7 +2,7 @@ name: CI Unit Tests
 
 on:
     push:
-        branches: [main, develop, chunk/btsig-west-module, chunk/ess-gatt-btsig]
+        branches: [main, develop, chunk/btsig-west-module, chunk/ess-gatt-btsig, chunk/vendor-co2-voc-gatt]
         paths:
             - "app/tests/**"
             - "app/src/**"
@@ -12,7 +12,7 @@ on:
             - "app/west.yml"
             - ".github/workflows/ci-unit-tests.yml"
     pull_request:
-        branches: [main, develop, chunk/btsig-west-module, chunk/ess-gatt-btsig]
+        branches: [main, develop, chunk/btsig-west-module, chunk/ess-gatt-btsig, chunk/vendor-co2-voc-gatt]
         paths:
             - "app/tests/**"
             - "app/src/**"
