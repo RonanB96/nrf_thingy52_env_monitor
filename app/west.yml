@@ -49,5 +49,11 @@ manifest:
           - mcuboot
           - nrfxlib
 
+    # Bluetooth SIG C11 characteristic/descriptor codecs (Zephyr module name: btsig)
+    - name: bluetooth-sig-python
+      remote: ronan
+      path: modules/lib/bluetooth-sig-python
+      revision: chunk/zephyr-module
+
   self:
     path: app
