@@ -38,6 +38,7 @@ extern const struct bt_gatt_service_static bas_svc;
  */
 static const uint8_t BATTERY_GOOD_THRESHOLD = 75U;
 static const uint8_t BATTERY_LOW_THRESHOLD = 25U;
+static const uint8_t BATTERY_LEVEL_MAX = 100U;
 static const uint32_t BLE_STACK_READY_DELAY_MS = 100U;
 
 /* GSS 3.31.2 Wireless External Power Source Connected: 0 = No. The generated
@@ -303,7 +304,7 @@ static int apply_state(uint8_t level, bool charging, bool level_known)
 	bool old_level_known = ble_battery_state.level_known;
 	int ret;
 
-	if (level_known && level > 100U) {
+	if (level_known && level > BATTERY_LEVEL_MAX) {
 		LOG_ERR("Battery level %u is outside the GSS range 0 to 100", level);
 		return -ERANGE;
 	}
@@ -357,7 +358,7 @@ static int refresh_from_hardware(void)
 		}
 		return bat_level;
 	}
-	if (bat_level > 100) {
+	if (bat_level > (int)BATTERY_LEVEL_MAX) {
 		LOG_ERR("Battery level %d is outside the GSS range 0 to 100", bat_level);
 		return -ERANGE;
 	}
