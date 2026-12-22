@@ -19,7 +19,38 @@
 DEFINE_FAKE_VALUE_FUNC(int, bt_enable, bt_ready_cb_t);
 DEFINE_FAKE_VALUE_FUNC(int, bt_le_adv_start, const struct bt_le_adv_param *, const struct bt_data *,
 		       size_t, const struct bt_data *, size_t);
+DEFINE_FAKE_VALUE_FUNC(int, bt_le_adv_update_data, const struct bt_data *, size_t,
+		       const struct bt_data *, size_t);
 DEFINE_FAKE_VALUE_FUNC(int, bt_le_adv_stop);
+
+/* Reconstruct the on-air LTV bytes that Zephyr will serialise from bt_data. */
+size_t mock_ble_serialise_bt_data(const struct bt_data *data, size_t count, uint8_t *out,
+				  size_t out_size)
+{
+	size_t offset = 0;
+	size_t i;
+
+	if (data == NULL || out == NULL) {
+		return 0;
+	}
+
+	for (i = 0; i < count; i++) {
+		size_t structure_size = (size_t)data[i].data_len + 2U;
+
+		if (offset + structure_size > out_size) {
+			return offset;
+		}
+		out[offset] = (uint8_t)(data[i].data_len + 1U);
+		out[offset + 1U] = data[i].type;
+		if (data[i].data_len > 0U && data[i].data != NULL) {
+			memcpy(&out[offset + 2U], data[i].data, data[i].data_len);
+		}
+		offset += structure_size;
+	}
+
+	return offset;
+}
+
 DEFINE_FAKE_VALUE_FUNC(int, bt_conn_cb_register, struct bt_conn_cb *);
 DEFINE_FAKE_VALUE_FUNC(int, bt_id_create, bt_addr_le_t *, uint8_t *);
 /* hwinfo_get_device_id is a Zephyr syscall: production code calls the
@@ -57,6 +88,7 @@ void mock_ble_reset(void)
 {
 	RESET_FAKE(bt_enable);
 	RESET_FAKE(bt_le_adv_start);
+	RESET_FAKE(bt_le_adv_update_data);
 	RESET_FAKE(bt_le_adv_stop);
 	RESET_FAKE(bt_conn_cb_register);
 	RESET_FAKE(bt_id_create);

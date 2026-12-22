@@ -28,6 +28,7 @@
 #include "btsig/service_membership/service_membership.h"
 #include "btsig/temperature.h"
 #include "btsig/types/uuid.h"
+#include "ble_advertiser.h"
 #include "ess_encode.h"
 #include "ess_service.h"
 #include "sensor_manager.h"
@@ -396,19 +397,21 @@ static bool trigger_matches(const struct ess_sensor *sensor, const uint8_t *old_
 				    (int16_t)sensor->ref_val);
 }
 
-static void notify_latest(struct ess_sensor *sensor, const struct bt_gatt_attr *chrc_attr,
+static bool notify_latest(struct ess_sensor *sensor, const struct bt_gatt_attr *chrc_attr,
 			  const uint8_t *old_wire, uint8_t old_len, bool old_known)
 {
 	int ret;
 
 	if (!trigger_matches(sensor, old_wire, old_len, old_known) || !sensor->notify_enabled) {
-		return;
+		return false;
 	}
 
 	ret = bt_gatt_notify(NULL, chrc_attr, sensor->wire, sensor->wire_len);
 	if (ret) {
 		LOG_WRN("Failed to send ESS notification: %d", ret);
 	}
+
+	return true;
 }
 
 static ssize_t read_cached_wire(struct bt_conn *conn, const struct bt_gatt_attr *attr, void *buf,
@@ -750,6 +753,7 @@ int ess_service_update(const struct sensor_data *data)
 	uint8_t old_wire[ESS_CHAR_WIRE_MAX];
 	uint8_t old_len;
 	bool old_known;
+	bool notification_pending = false;
 	int ret;
 
 	if (!ess_initialized) {
@@ -783,8 +787,9 @@ int ess_service_update(const struct sensor_data *data)
 			return ret;
 		}
 	}
-	notify_latest(&temperature_sensor, &ess_svc.attrs[ESS_ATTR_IDX_TEMPERATURE + 1], old_wire,
-		      old_len, old_known);
+	notification_pending |=
+		notify_latest(&temperature_sensor, &ess_svc.attrs[ESS_ATTR_IDX_TEMPERATURE + 1],
+			      old_wire, old_len, old_known);
 
 	old_len = humidity_sensor.wire_len;
 	old_known = humidity_sensor.value_known;
@@ -804,8 +809,9 @@ int ess_service_update(const struct sensor_data *data)
 			return ret;
 		}
 	}
-	notify_latest(&humidity_sensor, &ess_svc.attrs[ESS_ATTR_IDX_HUMIDITY + 1], old_wire,
-		      old_len, old_known);
+	notification_pending |=
+		notify_latest(&humidity_sensor, &ess_svc.attrs[ESS_ATTR_IDX_HUMIDITY + 1], old_wire,
+			      old_len, old_known);
 
 	old_len = pressure_sensor.wire_len;
 	old_known = pressure_sensor.value_known;
@@ -820,10 +826,15 @@ int ess_service_update(const struct sensor_data *data)
 		if (ret != 0) {
 			return ret;
 		}
-		notify_latest(&pressure_sensor, &ess_svc.attrs[ESS_ATTR_IDX_PRESSURE + 1], old_wire,
-			      old_len, old_known);
+		notification_pending |=
+			notify_latest(&pressure_sensor, &ess_svc.attrs[ESS_ATTR_IDX_PRESSURE + 1],
+				      old_wire, old_len, old_known);
 	} else {
 		pressure_sensor.value_known = false;
+	}
+
+	if (notification_pending) {
+		ble_advertiser_on_ess_notification_pending();
 	}
 
 	LOG_INF("ESS updated: T=%.2f°C, H=%.1f%%, P=%.3fkPa(%.2fhPa)", (double)data->temperature,

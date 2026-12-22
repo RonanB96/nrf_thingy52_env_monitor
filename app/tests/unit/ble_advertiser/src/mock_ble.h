@@ -14,7 +14,14 @@
 DECLARE_FAKE_VALUE_FUNC(int, bt_enable, bt_ready_cb_t);
 DECLARE_FAKE_VALUE_FUNC(int, bt_le_adv_start, const struct bt_le_adv_param *,
 			const struct bt_data *, size_t, const struct bt_data *, size_t);
+DECLARE_FAKE_VALUE_FUNC(int, bt_le_adv_update_data, const struct bt_data *, size_t,
+			const struct bt_data *, size_t);
 DECLARE_FAKE_VALUE_FUNC(int, bt_le_adv_stop);
+
+#define MOCK_BLE_MAX_AD_OCTETS 31U
+
+size_t mock_ble_serialise_bt_data(const struct bt_data *data, size_t count, uint8_t *out,
+				  size_t out_size);
 DECLARE_FAKE_VALUE_FUNC(int, bt_conn_cb_register, struct bt_conn_cb *);
 DECLARE_FAKE_VALUE_FUNC(int, bt_id_create, bt_addr_le_t *, uint8_t *);
 DECLARE_FAKE_VALUE_FUNC(ssize_t, z_impl_hwinfo_get_device_id, uint8_t *, size_t);
