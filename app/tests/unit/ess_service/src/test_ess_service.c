@@ -475,3 +475,7 @@ ZTEST(ess_service, test_local_ccc_enables_notify_on_update)
 	zassert_equal(ess_service_get_char_status(ESS_CHAR_TEMPERATURE, &st), 0);
 	zassert_false(st.notify_enabled, "CCC off must clear notify_enabled");
 }
+
+void ble_advertiser_on_ess_notification_pending(void)
+{
+}

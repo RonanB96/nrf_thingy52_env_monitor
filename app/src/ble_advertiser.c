@@ -4,42 +4,47 @@
  * SPDX-License-Identifier: LicenseRef-Nordic-5-Clause
  */
 
+#include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
 #include <zephyr/bluetooth/bluetooth.h>
 #include <zephyr/bluetooth/conn.h>
 #include <zephyr/bluetooth/gap.h>
-#include <zephyr/bluetooth/gatt.h>
-#include <zephyr/bluetooth/hci.h>
 #include <zephyr/bluetooth/uuid.h>
-#include <zephyr/settings/settings.h>
-#include <zephyr/sys/byteorder.h>
+#include <zephyr/random/random.h>
 #include <zephyr/drivers/hwinfo.h>
 #include "ble_advertiser.h"
 #include "ble_battery_service.h"
+#include "btsig/ad/ad_types.h"
+#include "btsig/ad/appearance.h"
+#include "btsig/ad/complete_list_of_16_bit_service_or_service_class_uuids.h"
+#include "btsig/ad/complete_local_name.h"
+#include "btsig/ad/flags.h"
+#include "btsig/ad/service_data_16_bit_uuid.h"
+#include "btsig/advertising/advertising.h"
+#include "btsig/advertising/builder.h"
+#include "btsig/service_data/environmental_sensing_service_data.h"
 #include "device_naming.h"
 #include "sensor_manager.h"
 
 LOG_MODULE_REGISTER(ble_advertiser, CONFIG_LOG_DEFAULT_LEVEL);
 
-/* Advertisement data array indices */
-enum ad_data_index {
-	AD_FLAGS = 0,
-	AD_NAME = 1,
-	AD_SERVICE_UUIDS = 2,
-	AD_APPEARANCE = 3,
-	AD_DATA_COUNT /* Total number of advertisement elements */
-};
-
-/* Using Zephyr's standard service UUID definitions:
- * BT_UUID_ESS_VAL (Environmental Sensing Service - 0x181A)
- * BT_UUID_BAS_VAL (Battery Service - 0x180F)
- * BT_UUID_DIS_VAL (Device Information Service - 0x180A)
- * All defined in zephyr/bluetooth/uuid.h
- */
+/* Legacy advertising and scan-response payloads are limited to 31 octets. */
+#define BLE_LEGACY_AD_MAX_OCTETS 31U
+#define BLE_AD_MAX_STRUCTURES    8U
+#define BLE_FLAGS_OCTET_COUNT    1U
+#define BLE_UUID16_LIST_COUNT    3U
+#define BLE_UUID16_IDX_ESS       0U
+#define BLE_UUID16_IDX_BAS       1U
+#define BLE_UUID16_IDX_DIS       2U
+#define BLE_ESS_REMAINDER_OCTETS 2U
+#define BLE_CHANGE_INDEX_HISTORY 4U
+/* Named Flags bits occupy 0..4; bits 5..7 of the first octet are RFU. */
+#define BLE_FLAGS_ASSIGNED_MASK  0x1FU
 
 /* Advertising state */
 static bool advertising_enabled = false;
@@ -60,6 +65,7 @@ static const uint32_t BLE_ADV_BACKOFF_STEP_MS = 100U; /* Additional backoff per 
 
 /* Bluetooth ready synchronization */
 static K_SEM_DEFINE(bt_ready_sem, 0, 1);
+static K_MUTEX_DEFINE(adv_payload_mutex);
 
 /* Legacy advertising parameters - ultra low power for months of battery life */
 static const struct bt_le_adv_param adv_param = {
@@ -72,20 +78,28 @@ static const struct bt_le_adv_param adv_param = {
 	.interval_max = BT_GAP_SCAN_SLOW_INTERVAL_2,
 };
 
-/* Advertisement data structure - minimal data for device discovery */
-static struct bt_data ad_data[] = {
-	BT_DATA_BYTES(BT_DATA_FLAGS, BT_LE_AD_NO_BREDR), /* No BR/EDR support */
-	BT_DATA(BT_DATA_NAME_COMPLETE, NULL, 0),         /* Complete name - set dynamically */
-	BT_DATA_BYTES(BT_DATA_UUID16_ALL,
-		      BT_UUID_16_ENCODE(BT_UUID_ESS_VAL),  /* Environmental Sensing Service */
-		      BT_UUID_16_ENCODE(BT_UUID_BAS_VAL),  /* Battery Service */
-		      BT_UUID_16_ENCODE(BT_UUID_DIS_VAL)), /* Device Information Service */
-	/* Appearance: Multi-Sensor (0x0552) */
-	BT_DATA_BYTES(BT_DATA_GAP_APPEARANCE, BT_UUID_16_ENCODE(BT_APPEARANCE_SENSOR_MULTI)),
-};
+static char device_name[BLE_DEVICE_NAME_LEN];
+static bool name_generated;
+static uint16_t ess_change_index;
+static uint16_t change_index_history[BLE_CHANGE_INDEX_HISTORY];
+static uint8_t change_index_history_count;
 
-BUILD_ASSERT(ARRAY_SIZE(ad_data) == AD_DATA_COUNT,
-	     "ad_data array size does not match AD_DATA_COUNT enum sentinel");
+static uint8_t ad_payload[BLE_LEGACY_AD_MAX_OCTETS];
+static uint8_t sd_payload[BLE_LEGACY_AD_MAX_OCTETS];
+static size_t ad_payload_len;
+static size_t sd_payload_len;
+static struct bt_data ad_data[BLE_AD_MAX_STRUCTURES];
+static struct bt_data sd_data[BLE_AD_MAX_STRUCTURES];
+static size_t ad_data_count;
+static size_t sd_data_count;
+
+static btsig_flags flags_value;
+static btsig_complete_local_name name_value;
+static btsig_complete_list_of_16_bit_service_or_service_class_uuids uuid_value;
+static btsig_appearance appearance_value;
+static btsig_service_data_16_bit_uuid service_data_value;
+
+static void generate_unique_device_name(char *name_buffer, size_t buffer_size);
 
 static void ble_disconnected(struct bt_conn *conn, uint8_t reason)
 {
@@ -102,12 +116,324 @@ static void ble_disconnected(struct bt_conn *conn, uint8_t reason)
 	 */
 }
 
+static int payload_to_bt_data(const uint8_t *payload, size_t payload_len, struct bt_data *out,
+			      size_t out_capacity, size_t *out_count)
+{
+	btsig_ad_iterator iterator = {0};
+	btsig_bytes bytes = {
+		.data = payload,
+		.size = payload_len,
+	};
+	btsig_error err;
+	size_t count = 0;
+
+	err = btsig_ad_iter_init(bytes, &iterator);
+	if (err.status != BTSIG_OK) {
+		return -EINVAL;
+	}
+
+	for (;;) {
+		btsig_ad_structure structure = {0};
+		bool found = false;
+
+		err = btsig_ad_iter_next(&iterator, &structure, &found);
+		if (err.status != BTSIG_OK) {
+			return -EINVAL;
+		}
+		if (!found) {
+			break;
+		}
+		if (count >= out_capacity || structure.data.size > UINT8_MAX) {
+			return -EMSGSIZE;
+		}
+
+		out[count].type = structure.type;
+		out[count].data_len = (uint8_t)structure.data.size;
+		out[count].data = structure.data.data;
+		count++;
+	}
+
+	*out_count = count;
+	return 0;
+}
+
+static bool change_index_recently_used(uint16_t candidate)
+{
+	uint8_t i;
+
+	for (i = 0; i < change_index_history_count; i++) {
+		if (change_index_history[i] == candidate) {
+			return true;
+		}
+	}
+
+	return false;
+}
+
+static bool change_index_is_available(uint16_t candidate)
+{
+	return (candidate != ess_change_index) && !change_index_recently_used(candidate);
+}
+
+static void reset_ess_change_index_state(void)
+{
+	ess_change_index = 0;
+	change_index_history_count = 0;
+	memset(change_index_history, 0, sizeof(change_index_history));
+}
+
+static void remember_change_index(uint16_t value)
+{
+	uint8_t i;
+
+	if (change_index_history_count < BLE_CHANGE_INDEX_HISTORY) {
+		change_index_history[change_index_history_count] = value;
+		change_index_history_count++;
+		return;
+	}
+
+	for (i = 1; i < BLE_CHANGE_INDEX_HISTORY; i++) {
+		change_index_history[i - 1U] = change_index_history[i];
+	}
+	change_index_history[BLE_CHANGE_INDEX_HISTORY - 1U] = value;
+}
+
+static uint16_t next_change_index(void)
+{
+	uint16_t candidate;
+
+	/* ESP 1.0.1 §5.1.4: any two-octet pseudo-random value that has not
+	 * been recently used. Keep drawing; do not fall back to increment.
+	 */
+	do {
+		candidate = (uint16_t)sys_rand32_get();
+	} while (!change_index_is_available(candidate));
+
+	return candidate;
+}
+
+static int encode_ess_service_data(void)
+{
+	btsig_environmental_sensing_service_data remainder = {
+		.change_index = ess_change_index,
+	};
+	uint8_t remainder_wire[BLE_ESS_REMAINDER_OCTETS];
+	size_t written = 0;
+	btsig_error err;
+
+	err = btsig_encode_environmental_sensing_service_data(&remainder, remainder_wire,
+							      sizeof(remainder_wire), &written);
+	if (err.status != BTSIG_OK || written != BLE_ESS_REMAINDER_OCTETS) {
+		LOG_ERR("Failed to encode ESS Service Data remainder: %d", err.status);
+		return -EINVAL;
+	}
+
+	memset(&service_data_value, 0, sizeof(service_data_value));
+	service_data_value.service_uuid = BT_UUID_ESS_VAL;
+	service_data_value.additional_service_data.count = (uint16_t)written;
+	memcpy(service_data_value.additional_service_data.data, remainder_wire, written);
+	return 0;
+}
+
+static void fill_typed_ad_values(void)
+{
+	size_t name_len = strlen(device_name);
+
+	memset(&flags_value, 0, sizeof(flags_value));
+	flags_value.flags.count = BLE_FLAGS_OCTET_COUNT;
+	/* Core 6.3 GAP general discoverable, LE-only: General Discoverable and
+	 * BR/EDR Not Supported. RFU bits stay zero.
+	 */
+	flags_value.flags.data[0] = (uint8_t)((BTSIG_AD_FLAGS_LE_GENERAL_DISCOVERABLE_MODE |
+					       BTSIG_AD_FLAGS_BREDR_NOT_SUPPORTED) &
+					      BLE_FLAGS_ASSIGNED_MASK);
+
+	memset(&name_value, 0, sizeof(name_value));
+	if (name_len > sizeof(name_value.complete_local_name.data)) {
+		name_len = sizeof(name_value.complete_local_name.data);
+	}
+	name_value.complete_local_name.size = (uint16_t)name_len;
+	memcpy(name_value.complete_local_name.data, device_name, name_len);
+
+	memset(&uuid_value, 0, sizeof(uuid_value));
+	uuid_value.service_or_service_class_uuids.count = BLE_UUID16_LIST_COUNT;
+	uuid_value.service_or_service_class_uuids.data[BLE_UUID16_IDX_ESS] = BT_UUID_ESS_VAL;
+	uuid_value.service_or_service_class_uuids.data[BLE_UUID16_IDX_BAS] = BT_UUID_BAS_VAL;
+	uuid_value.service_or_service_class_uuids.data[BLE_UUID16_IDX_DIS] = BT_UUID_DIS_VAL;
+
+	memset(&appearance_value, 0, sizeof(appearance_value));
+	appearance_value.appearance = BTSIG_APPEARANCE_VALUE_SENSOR_MULTI_SENSOR;
+}
+
+static int append_typed_field(btsig_ad_builder *builder, uint8_t type, const void *value,
+			      size_t value_size)
+{
+	btsig_error err = btsig_ad_builder_append_typed(builder, type, value, value_size);
+
+	if (err.status == BTSIG_BUFFER_TOO_SMALL) {
+		return -EMSGSIZE;
+	}
+	if (err.status != BTSIG_OK) {
+		return -EINVAL;
+	}
+
+	return 0;
+}
+
+static int build_payload(uint8_t *output, size_t capacity, bool include_flags, bool include_name,
+			 bool include_uuids, bool include_appearance, bool include_service_data,
+			 size_t *written)
+{
+	btsig_ad_builder builder = {0};
+	btsig_error err;
+	int ret;
+
+	err = btsig_ad_builder_init(output, capacity, &builder);
+	if (err.status != BTSIG_OK) {
+		return -EINVAL;
+	}
+
+	if (include_flags) {
+		ret = append_typed_field(&builder, BTSIG_AD_TYPE_FLAGS, &flags_value,
+					 sizeof(flags_value));
+		if (ret != 0) {
+			return ret;
+		}
+	}
+
+	if (include_name) {
+		ret = append_typed_field(&builder, BTSIG_AD_TYPE_COMPLETE_LOCAL_NAME, &name_value,
+					 sizeof(name_value));
+		if (ret != 0) {
+			return ret;
+		}
+	}
+
+	if (include_uuids) {
+		ret = append_typed_field(
+			&builder,
+			BTSIG_AD_TYPE_COMPLETE_LIST_OF_16_BIT_SERVICE_OR_SERVICE_CLASS_UUIDS,
+			&uuid_value, sizeof(uuid_value));
+		if (ret != 0) {
+			return ret;
+		}
+	}
+
+	if (include_appearance) {
+		ret = append_typed_field(&builder, BTSIG_AD_TYPE_APPEARANCE, &appearance_value,
+					 sizeof(appearance_value));
+		if (ret != 0) {
+			return ret;
+		}
+	}
+
+	if (include_service_data) {
+		ret = append_typed_field(&builder, BTSIG_AD_TYPE_SERVICE_DATA_16_BIT_UUID,
+					 &service_data_value, sizeof(service_data_value));
+		if (ret != 0) {
+			return ret;
+		}
+	}
+
+	err = btsig_ad_builder_finish(&builder, false, written);
+	if (err.status == BTSIG_BUFFER_TOO_SMALL) {
+		return -EMSGSIZE;
+	}
+	if (err.status != BTSIG_OK) {
+		return -EINVAL;
+	}
+
+	return 0;
+}
+
+static int rebuild_advertising_payloads(void)
+{
+	int ret;
+
+	if (!name_generated) {
+		generate_unique_device_name(device_name, sizeof(device_name));
+		name_generated = true;
+	}
+
+	fill_typed_ad_values();
+	ret = encode_ess_service_data();
+	if (ret != 0) {
+		return ret;
+	}
+
+	sd_payload_len = 0;
+	sd_data_count = 0;
+
+	ret = build_payload(ad_payload, sizeof(ad_payload), true, true, true, true, true,
+			    &ad_payload_len);
+	if (ret == -EMSGSIZE) {
+		/* ESP 1.0.1 allows Local Name and Appearance in Advertising Data
+		 * or Scan Response Data. Keep Flags, ESS UUID, and Service Data
+		 * in Advertising Data.
+		 */
+		ret = build_payload(ad_payload, sizeof(ad_payload), true, true, true, false, true,
+				    &ad_payload_len);
+		if (ret == 0) {
+			ret = build_payload(sd_payload, sizeof(sd_payload), false, false, false,
+					    true, false, &sd_payload_len);
+		} else if (ret == -EMSGSIZE) {
+			ret = build_payload(ad_payload, sizeof(ad_payload), true, false, true,
+					    false, true, &ad_payload_len);
+			if (ret == 0) {
+				ret = build_payload(sd_payload, sizeof(sd_payload), false, true,
+						    false, true, false, &sd_payload_len);
+			}
+		}
+	}
+	if (ret != 0) {
+		LOG_ERR("Failed to build advertising payload: %d", ret);
+		return ret;
+	}
+	if (ad_payload_len > BLE_LEGACY_AD_MAX_OCTETS ||
+	    sd_payload_len > BLE_LEGACY_AD_MAX_OCTETS) {
+		LOG_ERR("Advertising payload exceeds the legacy 31-octet limit");
+		return -EMSGSIZE;
+	}
+
+	ret = payload_to_bt_data(ad_payload, ad_payload_len, ad_data, ARRAY_SIZE(ad_data),
+				 &ad_data_count);
+	if (ret != 0) {
+		return ret;
+	}
+
+	if (sd_payload_len == 0U) {
+		sd_data_count = 0;
+		return 0;
+	}
+
+	return payload_to_bt_data(sd_payload, sd_payload_len, sd_data, ARRAY_SIZE(sd_data),
+				  &sd_data_count);
+}
+
+static const struct bt_data *scan_response_ptr(void)
+{
+	return (sd_data_count > 0U) ? sd_data : NULL;
+}
+
+static int start_legacy_advertising(void)
+{
+	return bt_le_adv_start(&adv_param, ad_data, ad_data_count, scan_response_ptr(),
+			       sd_data_count);
+}
+
 static void ble_recycled(void)
 {
+	int ret;
+
 	LOG_INF("Connection recycled - restarting advertising");
 
-	/* Now it's safe to restart advertising as connection object is freed */
-	int ret = bt_le_adv_start(&adv_param, ad_data, ARRAY_SIZE(ad_data), NULL, 0);
+	k_mutex_lock(&adv_payload_mutex, K_FOREVER);
+	ret = rebuild_advertising_payloads();
+	if (ret == 0) {
+		ret = start_legacy_advertising();
+	}
+	k_mutex_unlock(&adv_payload_mutex);
+
 	if (ret) {
 		LOG_ERR("Failed to restart advertising after recycle: %d (%s)", ret,
 			ret == -ENOMEM ? "ENOMEM (out of memory)" : "other error");
@@ -180,24 +506,6 @@ static void generate_unique_device_name(char *name_buffer, size_t buffer_size)
 	LOG_INF("Generated unique device name: %s", name_buffer);
 }
 
-static int update_advertisement_data(const struct ble_sensor_data *data)
-{
-	/* Generate unique device name */
-	static char device_name[BLE_DEVICE_NAME_LEN];
-	static bool name_generated = false;
-
-	if (!name_generated) {
-		generate_unique_device_name(device_name, sizeof(device_name));
-		name_generated = true;
-	}
-
-	ad_data[AD_NAME].data = device_name;
-	ad_data[AD_NAME].data_len = strlen(device_name);
-	(void)data;
-
-	return 0;
-}
-
 /**
  * @brief Preset identity 0 with a static random address derived from hardware ID.
  *
@@ -261,11 +569,36 @@ static void bt_ready_cb(int err)
 	LOG_INF("Semaphore signaled successfully");
 }
 
+void ble_advertiser_on_ess_notification_pending(void)
+{
+	int ret;
+
+	k_mutex_lock(&adv_payload_mutex, K_FOREVER);
+	ess_change_index = next_change_index();
+	remember_change_index(ess_change_index);
+	ret = rebuild_advertising_payloads();
+	if (ret == 0 && advertising_enabled) {
+		ret = bt_le_adv_update_data(ad_data, ad_data_count, scan_response_ptr(),
+					    sd_data_count);
+	}
+	k_mutex_unlock(&adv_payload_mutex);
+
+	if (ret) {
+		LOG_WRN("Failed to refresh advertising after ESS notification: %d", ret);
+	} else {
+		LOG_INF("ESS Service Data Change Index updated to 0x%04X", ess_change_index);
+	}
+}
+
 int ble_advertiser_init(void)
 {
 	int ret;
 
 	LOG_INF("Initializing BLE advertiser");
+
+	reset_ess_change_index_state();
+	ess_change_index = next_change_index();
+	remember_change_index(ess_change_index);
 
 	ret = configure_static_ble_identity();
 	if (ret) {
@@ -303,7 +636,7 @@ int ble_advertiser_start(const struct ble_sensor_data *data)
 
 	LOG_INF("Bluetooth is ready, proceeding with advertising setup");
 
-	update_advertisement_data(data);
+	(void)data;
 
 	/* Give the Bluetooth controller extra time to fully initialize */
 	k_msleep((int32_t)BLE_CONTROLLER_INIT_DELAY_MS);
@@ -319,10 +652,19 @@ int ble_advertiser_start(const struct ble_sensor_data *data)
 		k_msleep((int32_t)BLE_ADV_STOP_DELAY_MS); /* Give time for stop to complete */
 	}
 
+	k_mutex_lock(&adv_payload_mutex, K_FOREVER);
+	ret = rebuild_advertising_payloads();
+	k_mutex_unlock(&adv_payload_mutex);
+	if (ret != 0) {
+		return ret;
+	}
+
 	/* Start legacy advertising with retry logic */
 	LOG_INF("Starting BLE legacy advertising...");
 	for (int retry = 0; retry < BLE_ADV_RETRY_MAX; retry++) {
-		ret = bt_le_adv_start(&adv_param, ad_data, ARRAY_SIZE(ad_data), NULL, 0);
+		k_mutex_lock(&adv_payload_mutex, K_FOREVER);
+		ret = start_legacy_advertising();
+		k_mutex_unlock(&adv_payload_mutex);
 		if (ret == 0) {
 			advertising_enabled = true;
 			LOG_INF("Legacy advertising started successfully");

@@ -52,6 +52,15 @@ int ble_advertiser_start(const struct ble_sensor_data *data);
  */
 int ble_advertiser_stop(void);
 
+/**
+ * @brief Record that a new ESS notification is pending.
+ *
+ * Updates the Environmental Sensing Service Data Change Index to a
+ * two-octet value that has not been used recently (ESP 1.0.1 §5.1.4).
+ * If advertising is active, the on-air payload is refreshed.
+ */
+void ble_advertiser_on_ess_notification_pending(void);
+
 #ifdef __cplusplus
 }
 #endif

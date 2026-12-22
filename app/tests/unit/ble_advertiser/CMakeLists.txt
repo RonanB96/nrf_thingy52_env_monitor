@@ -5,6 +5,14 @@ cmake_minimum_required(VERSION 3.20.0)
 find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
 project(unit_ble_advertiser)
 
+# Generated btsig layouts assume 8-byte alignment of uint64_t and double.
+# i386 SysV defaults those types to 4-byte alignment, so native_sim 32-bit
+# needs -malign-double for the library and the test translation units.
+if(CONFIG_BTSIG AND NOT CONFIG_64BIT)
+	target_compile_options(btsig PRIVATE -malign-double)
+	target_compile_options(app PRIVATE -malign-double)
+endif()
+
 # Shared FFF globals.
 add_subdirectory(${CMAKE_SOURCE_DIR}/../common/mocks mocks)
 
@@ -24,6 +32,10 @@ target_include_directories(app PRIVATE
 )
 
 target_link_libraries(app PRIVATE app_test_mocks)
+
+# native_sim already provides z_impl_sys_rand_get in random_entropy_device.c.
+# Wrap it so tests can script draws without a second definition.
+zephyr_ld_options(-Wl,--wrap=z_impl_sys_rand_get)
 
 # ble_advertiser.c uses snprintf via <stdio.h> indirectly through Zephyr's
 # default libc auto-include chain. Under CONFIG_EXTERNAL_LIBC=y on the
