@@ -5,6 +5,14 @@ cmake_minimum_required(VERSION 3.20.0)
 find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
 project(unit_ess_service)
 
+# Generated btsig layouts assume 8-byte alignment of uint64_t and double.
+# i386 SysV defaults those types to 4-byte alignment, so native_sim 32-bit
+# needs -malign-double for the library and the test translation units.
+if(CONFIG_BTSIG AND NOT CONFIG_64BIT)
+	target_compile_options(btsig PRIVATE -malign-double)
+	target_compile_options(app PRIVATE -malign-double)
+endif()
+
 # Shared FFF mocks: bt_gatt_*, sensor_manager_*, DEFINE_FFF_GLOBALS.
 add_subdirectory(${CMAKE_SOURCE_DIR}/../common/mocks mocks)
 

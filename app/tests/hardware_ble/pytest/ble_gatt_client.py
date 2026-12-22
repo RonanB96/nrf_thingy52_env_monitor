@@ -62,8 +62,6 @@ class GattSnapshot:
     temperature_c: float
     humidity_percent: float
     pressure_pa: float
-    co2_ppm: float | int
-    tvoc_ppb: int
     battery_percent: int
     uptime_seconds: int
     special_values: dict[str, str] = field(default_factory=dict)
@@ -392,15 +390,8 @@ async def read_snapshot(
         temperature, _ = await _read_characteristic(sig_device, TemperatureCharacteristic)
         humidity, _ = await _read_characteristic(sig_device, HumidityCharacteristic)
         pressure, _ = await _read_characteristic(sig_device, PressureCharacteristic)
-        co2, co2_special = await _read_characteristic(sig_device, CO2ConcentrationCharacteristic)
-        tvoc, tvoc_special = await _read_characteristic(sig_device, VOCConcentrationCharacteristic)
         battery, _ = await _read_characteristic(sig_device, BatteryLevelCharacteristic)
         uptime, _ = await _read_characteristic(sig_device, Thingy52UptimeCharacteristic)
-
-        if co2_special:
-            special_values["co2_ppm"] = co2_special
-        if tvoc_special:
-            special_values["tvoc_ppb"] = tvoc_special
     finally:
         await sig_device.disconnect()
 
@@ -408,8 +399,6 @@ async def read_snapshot(
         temperature_c=float(temperature),
         humidity_percent=float(humidity),
         pressure_pa=float(pressure),
-        co2_ppm=co2,
-        tvoc_ppb=int(tvoc),
         battery_percent=int(battery),
         uptime_seconds=int(uptime),
         special_values=special_values,

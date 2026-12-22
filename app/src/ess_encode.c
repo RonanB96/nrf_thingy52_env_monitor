@@ -1,73 +1,87 @@
 /*
  * SPDX-License-Identifier: LicenseRef-Nordic-5-Clause
  *
- * Pure encoders for BLE Environmental Sensing Service. See ess_encode.h.
- *
- * Limits:
- *   Temperature/humidity per Bluetooth SIG ESS characteristic YAMLs.
- *   Pressure per LPS22HB datasheet operating range (26.0..126.0 kPa).
+ * ESS measurement encode wrappers around the generated btsig codecs.
  */
 
+#include <errno.h>
 #include <math.h>
+
+#include "btsig/humidity.h"
+#include "btsig/pressure.h"
+#include "btsig/temperature.h"
 #include "ess_encode.h"
 
-#define ESS_TEMP_SCALE       100.0f   /* \u00b0C  -> 0.01 \u00b0C */
-#define ESS_HUM_SCALE        100.0f   /* %    -> 0.01 % */
-#define ESS_PRESS_KPA_TO_DPA 10000.0f /* kPa -> 0.1 Pa */
+/* Zephyr SENSOR_CHAN_PRESS reports kilopascals. Pressure YAML uses pascals. */
+static const float ESS_KPA_TO_PA = 1000.0f;
 
-int16_t ess_encode_temperature(float temp_celsius)
+static int ess_errno_from_btsig(btsig_status status)
 {
-	if (isnan(temp_celsius) || isinf(temp_celsius)) {
-		return ESS_UNKNOWN_S16;
+	if (status == BTSIG_OK) {
+		return 0;
 	}
-	float scaled = temp_celsius * ESS_TEMP_SCALE;
-	if (scaled <= (float)ESS_TEMP_MIN_E_2C) {
-		return (int16_t)ESS_TEMP_MIN_E_2C;
+	if (status == BTSIG_OUT_OF_RANGE) {
+		return -ERANGE;
 	}
-	if (scaled >= (float)ESS_TEMP_MAX_E_2C) {
-		return (int16_t)ESS_TEMP_MAX_E_2C;
-	}
-	return (int16_t)scaled;
+
+	return -EINVAL;
 }
 
-uint16_t ess_encode_humidity(float humidity_percent)
+int ess_encode_temperature(float temp_celsius, uint8_t *out, size_t out_size, size_t *written)
 {
-	if (isnan(humidity_percent) || isinf(humidity_percent)) {
-		return ESS_UNKNOWN_U16;
+	btsig_temperature value;
+	btsig_error err;
+
+	if (!isfinite(temp_celsius)) {
+		return ess_encode_temperature_not_known(out, out_size, written);
 	}
-	float scaled = humidity_percent * ESS_HUM_SCALE;
-	if (scaled <= (float)ESS_HUM_MIN_E_2PCT) {
-		return (uint16_t)ESS_HUM_MIN_E_2PCT;
-	}
-	if (scaled >= (float)ESS_HUM_MAX_E_2PCT) {
-		return (uint16_t)ESS_HUM_MAX_E_2PCT;
-	}
-	return (uint16_t)scaled;
+
+	value.temperature = (double)temp_celsius;
+	err = btsig_encode_temperature(&value, out, out_size, written);
+	return ess_errno_from_btsig(err.status);
 }
 
-uint32_t ess_encode_pressure(float pressure_kpa)
+int ess_encode_humidity(float humidity_percent, uint8_t *out, size_t out_size, size_t *written)
 {
-	if (isnan(pressure_kpa) || isinf(pressure_kpa)) {
-		return (uint32_t)ESS_PRESS_MIN_DPA;
+	btsig_humidity value;
+	btsig_error err;
+
+	if (!isfinite(humidity_percent)) {
+		return ess_encode_humidity_not_known(out, out_size, written);
 	}
-	float scaled = pressure_kpa * ESS_PRESS_KPA_TO_DPA;
-	if (scaled <= (float)ESS_PRESS_MIN_DPA) {
-		return (uint32_t)ESS_PRESS_MIN_DPA;
-	}
-	if (scaled >= (float)ESS_PRESS_MAX_DPA) {
-		return (uint32_t)ESS_PRESS_MAX_DPA;
-	}
-	return (uint32_t)scaled;
+
+	value.humidity = (double)humidity_percent;
+	err = btsig_encode_humidity(&value, out, out_size, written);
+	return ess_errno_from_btsig(err.status);
 }
 
-uint16_t ess_encode_co2(uint16_t co2_ppm)
+int ess_encode_pressure(float pressure_kpa, uint8_t *out, size_t out_size, size_t *written)
 {
-	return co2_ppm;
+	btsig_pressure value;
+	btsig_error err;
+
+	if (!isfinite(pressure_kpa)) {
+		return -ENODATA;
+	}
+
+	value.pressure = (double)pressure_kpa * (double)ESS_KPA_TO_PA;
+	err = btsig_encode_pressure(&value, out, out_size, written);
+	return ess_errno_from_btsig(err.status);
 }
 
-uint16_t ess_encode_tvoc(uint16_t tvoc_ppb)
+int ess_encode_temperature_not_known(uint8_t *out, size_t out_size, size_t *written)
 {
-	return tvoc_ppb;
+	btsig_error err =
+		btsig_encode_sentinel_temperature(BTSIG_NOT_KNOWN, out, out_size, written);
+
+	return ess_errno_from_btsig(err.status);
+}
+
+int ess_encode_humidity_not_known(uint8_t *out, size_t out_size, size_t *written)
+{
+	btsig_error err = btsig_encode_sentinel_humidity(BTSIG_NOT_KNOWN, out, out_size, written);
+
+	return ess_errno_from_btsig(err.status);
 }
 
 bool ess_should_notify_16(enum ess_trigger_condition condition, int16_t old_val, int16_t new_val,

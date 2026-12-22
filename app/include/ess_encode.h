@@ -1,40 +1,22 @@
 /*
  * SPDX-License-Identifier: LicenseRef-Nordic-5-Clause
  *
- * Pure encoding helpers for the BLE Environmental Sensing Service.
- * Separated from ess_service.c so they can be unit-tested without the BT
- * stack. No Zephyr/BT dependencies.
- *
- * Wire formats per Bluetooth SIG ESS YAMLs in docs/datasheets/bluetooth-sig/:
- *   temperature  : sint16, 0.01 \u00b0C   ; "value not known" = 0x8000
- *   humidity     : uint16, 0.01 %      ; "value not known" = 0xFFFF
- *   pressure     : uint32, 0.1 Pa      ; no fixed range
- *   CO2 / VOC    : uint16, ppm / ppb   ; "value not known" = 0xFFFF
+ * ESS measurement and trigger helpers. Measurement octets are produced by the
+ * generated btsig codecs. Trigger evaluation is application behaviour.
  */
 
 #ifndef ESS_ENCODE_H_
 #define ESS_ENCODE_H_
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/* BT SIG "value not known" sentinels. */
-#define ESS_UNKNOWN_S16 ((int16_t)0x8000)
-#define ESS_UNKNOWN_U16 0xFFFFU
-
-/* Wire-format limits (see ess_encode.c for citations). */
-#define ESS_TEMP_MIN_E_2C  (-27315)
-#define ESS_TEMP_MAX_E_2C  32767
-#define ESS_HUM_MIN_E_2PCT 0U
-#define ESS_HUM_MAX_E_2PCT 10000U
-#define ESS_PRESS_MIN_DPA  260000UL  /* 260.0 hPa */
-#define ESS_PRESS_MAX_DPA  1260000UL /* 1260.0 hPa */
-
-/* ESS Trigger Setting conditions (Bluetooth SIG ESS, Trigger Setting descriptor). */
+/* ESS Trigger Setting conditions (Bluetooth SIG ESS 1.0.1, Table 3.11). */
 enum ess_trigger_condition {
 	ESS_TRIGGER_INACTIVE = 0x00,
 	ESS_TRIGGER_FIXED_TIME_INTERVAL = 0x01,
@@ -49,15 +31,19 @@ enum ess_trigger_condition {
 };
 
 /*
- * Encode floating-point sensor reading into BLE wire format. Out-of-range
- * inputs are clamped to the valid range; NaN/Inf return the SIG "unknown"
- * sentinel where one is defined.
+ * Encode a sensor reading through the generated characteristic codec.
+ * Temperature is degrees Celsius, humidity is percent, pressure is kilopascals.
+ * Out-of-range and non-finite pressure fail. Non-finite temperature or humidity
+ * is encoded as BTSIG_NOT_KNOWN.
+ *
+ * @return 0 on success, negative errno on failure.
  */
-int16_t ess_encode_temperature(float temp_celsius);
-uint16_t ess_encode_humidity(float humidity_percent);
-uint32_t ess_encode_pressure(float pressure_kpa);
-uint16_t ess_encode_co2(uint16_t co2_ppm);
-uint16_t ess_encode_tvoc(uint16_t tvoc_ppb);
+int ess_encode_temperature(float temp_celsius, uint8_t *out, size_t out_size, size_t *written);
+int ess_encode_humidity(float humidity_percent, uint8_t *out, size_t out_size, size_t *written);
+int ess_encode_pressure(float pressure_kpa, uint8_t *out, size_t out_size, size_t *written);
+
+int ess_encode_temperature_not_known(uint8_t *out, size_t out_size, size_t *written);
+int ess_encode_humidity_not_known(uint8_t *out, size_t out_size, size_t *written);
 
 /*
  * Trigger evaluation for ESS notifications. Returns true when the trigger

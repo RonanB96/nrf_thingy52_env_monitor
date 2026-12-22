@@ -21,9 +21,8 @@ struct sensor_data;
 /**
  * @brief Initialize the Environmental Sensing Service
  *
- * This function initializes the Bluetooth Environmental Sensing Service (ESS)
- * and sets up all supported characteristics: Temperature, Humidity, Pressure,
- * CO2 Concentration, and TVOC Concentration.
+ * Places Temperature, Humidity, and Pressure on ESS after the membership
+ * helper permits each characteristic UUID.
  *
  * @return 0 on success, negative error code on failure
  */
@@ -32,16 +31,10 @@ int ess_service_init(void);
 /**
  * @brief Update ESS characteristics with sensor data
  *
- * Updates all Environmental Sensing Service characteristics with the provided
- * sensor data. Only sends notifications if values have changed and notifications
- * are enabled by the client.
- *
- * Data formats follow Bluetooth SIG specifications:
- * - Temperature: 0.01°C units (e.g., 2000 = 20.00°C)
- * - Humidity: 0.01% units (e.g., 5000 = 50.00%)
- * - Pressure: 0.1 hPa units (e.g., 10130 = 1013.0 hPa)
- * - CO2: ppm (direct value, custom characteristic)
- * - TVOC: ppb (direct value, custom characteristic)
+ * Updates Temperature, Humidity, and Pressure with the provided sensor data.
+ * Notifications are sent only when the ES Trigger Setting condition is met
+ * and the client has enabled notifications. Only the latest encoded value is
+ * sent.
  *
  * @param data Pointer to sensor data structure
  *
@@ -50,49 +43,25 @@ int ess_service_init(void);
 int ess_service_update(const struct sensor_data *data);
 
 /**
- * @brief Get current temperature value
+ * @brief Get current temperature wire value
  *
- * Returns the current temperature value in 0.01°C units.
- *
- * @return Temperature in 0.01°C (e.g., 2000 = 20.00°C)
+ * @return Temperature in 0.01°C units, or negative errno
  */
 int ess_service_get_temperature(void);
 
 /**
- * @brief Get current humidity value
+ * @brief Get current humidity wire value
  *
- * Returns the current humidity value in 0.01% units.
- *
- * @return Humidity in 0.01% (e.g., 5000 = 50.00%)
+ * @return Humidity in 0.01% units, or negative errno
  */
 int ess_service_get_humidity(void);
 
 /**
- * @brief Get current pressure value
+ * @brief Get current pressure wire value
  *
- * Returns the current pressure value in Pa units.
- *
- * @return Pressure in Pa (e.g., 101325 = 1013.25 hPa)
+ * @return Pressure in 0.1 Pa units, or negative errno
  */
 int ess_service_get_pressure(void);
-
-/**
- * @brief Get current CO2 concentration
- *
- * Returns the current CO2 concentration in ppm.
- *
- * @return CO2 concentration in ppm
- */
-int ess_service_get_co2(void);
-
-/**
- * @brief Get current TVOC concentration
- *
- * Returns the current TVOC concentration in ppb.
- *
- * @return TVOC concentration in ppb
- */
-int ess_service_get_tvoc(void);
 
 /**
  * @brief ESS characteristic identifiers.
@@ -101,8 +70,6 @@ enum ess_char_id {
 	ESS_CHAR_TEMPERATURE = 0,
 	ESS_CHAR_HUMIDITY,
 	ESS_CHAR_PRESSURE,
-	ESS_CHAR_CO2,
-	ESS_CHAR_TVOC,
 	ESS_CHAR_COUNT,
 };
 

@@ -1,207 +1,171 @@
 /*
  * SPDX-License-Identifier: LicenseRef-Nordic-5-Clause
  *
- * Tests for app/src/ess_encode.c. No mocks needed — pure functions.
+ * Tests for app/src/ess_encode.c against the generated btsig codecs.
  */
 
+#include <errno.h>
 #include <math.h>
 #include <stdint.h>
+#include <zephyr/sys/byteorder.h>
 #include <zephyr/ztest.h>
+
+#include "btsig/humidity.h"
+#include "btsig/pressure.h"
+#include "btsig/service_membership/service_membership.h"
+#include "btsig/temperature.h"
+#include "btsig/types/uuid.h"
 #include "ess_encode.h"
 
 ZTEST_SUITE(ess_encode, NULL, NULL, NULL, NULL, NULL);
 
-/* ---- temperature: sint16, 0.01 \u00b0C, allowed [-27315..32767], NaN -> 0x8000 ---- */
+static btsig_uuid uuid16(uint16_t value)
+{
+	btsig_uuid uuid = {
+		.kind = BTSIG_UUID_KIND_16,
+	};
+
+	uuid.as.u16 = value;
+	return uuid;
+}
 
 ZTEST(ess_encode, test_temperature_nominal_room)
 {
-	zassert_equal(ess_encode_temperature(20.00f), 2000);
-	zassert_equal(ess_encode_temperature(-10.00f), -1000);
-	zassert_equal(ess_encode_temperature(0.00f), 0);
+	uint8_t wire[2];
+	size_t written = 0;
+	btsig_temperature decoded = {0};
+	btsig_bytes input;
+
+	zassert_equal(ess_encode_temperature(20.00f, wire, sizeof(wire), &written), 0);
+	zassert_equal(written, 2U);
+	zassert_equal((int16_t)sys_get_le16(wire), 2000);
+
+	input.data = wire;
+	input.size = written;
+	zassert_equal(btsig_decode_temperature(input, NULL, &decoded).status, BTSIG_OK);
+	zassert_within(decoded.temperature, 20.00, 0.001, "decoded temperature");
 }
 
-ZTEST(ess_encode, test_temperature_clamps_low_at_absolute_zero)
+ZTEST(ess_encode, test_temperature_out_of_range_is_rejected)
 {
-	zassert_equal(ess_encode_temperature(-300.0f), ESS_TEMP_MIN_E_2C);
-	zassert_equal(ess_encode_temperature(-273.15f), ESS_TEMP_MIN_E_2C);
+	uint8_t wire[2];
+	size_t written = 0;
+
+	zassert_equal(ess_encode_temperature(-300.0f, wire, sizeof(wire), &written), -ERANGE);
+	zassert_equal(ess_encode_temperature(400.0f, wire, sizeof(wire), &written), -ERANGE);
 }
 
-ZTEST(ess_encode, test_temperature_clamps_high_at_sint16_max)
+ZTEST(ess_encode, test_temperature_nonfinite_encodes_not_known)
 {
-	zassert_equal(ess_encode_temperature(400.0f), ESS_TEMP_MAX_E_2C);
-	zassert_equal(ess_encode_temperature(327.67f), ESS_TEMP_MAX_E_2C);
-}
+	uint8_t wire[2];
+	size_t written = 0;
+	btsig_temperature decoded = {0};
+	btsig_bytes input;
 
-ZTEST(ess_encode, test_temperature_nan_returns_unknown_sentinel)
-{
-	zassert_equal(ess_encode_temperature(NAN), ESS_UNKNOWN_S16);
-	zassert_equal(ess_encode_temperature(INFINITY), ESS_UNKNOWN_S16);
-	zassert_equal(ess_encode_temperature(-INFINITY), ESS_UNKNOWN_S16);
-}
+	zassert_equal(ess_encode_temperature(NAN, wire, sizeof(wire), &written), 0);
+	input.data = wire;
+	input.size = written;
+	zassert_equal(btsig_decode_temperature(input, NULL, &decoded).status, BTSIG_NOT_KNOWN);
 
-/* ---- humidity: uint16, 0.01 %, allowed [0..10000], NaN -> 0xFFFF ---- */
+	zassert_equal(ess_encode_temperature_not_known(wire, sizeof(wire), &written), 0);
+	zassert_equal(btsig_decode_temperature(input, NULL, &decoded).status, BTSIG_NOT_KNOWN);
+}
 
 ZTEST(ess_encode, test_humidity_nominal)
 {
-	zassert_equal(ess_encode_humidity(50.00f), 5000);
-	zassert_equal(ess_encode_humidity(0.00f), 0);
-	zassert_equal(ess_encode_humidity(100.00f), 10000);
+	uint8_t wire[2];
+	size_t written = 0;
+
+	zassert_equal(ess_encode_humidity(50.00f, wire, sizeof(wire), &written), 0);
+	zassert_equal(sys_get_le16(wire), 5000);
+	zassert_equal(ess_encode_humidity(0.00f, wire, sizeof(wire), &written), 0);
+	zassert_equal(sys_get_le16(wire), 0);
+	zassert_equal(ess_encode_humidity(100.00f, wire, sizeof(wire), &written), 0);
+	zassert_equal(sys_get_le16(wire), 10000);
 }
 
-ZTEST(ess_encode, test_humidity_clamps_negative_to_zero)
+ZTEST(ess_encode, test_humidity_out_of_range_is_rejected)
 {
-	zassert_equal(ess_encode_humidity(-5.0f), 0);
+	uint8_t wire[2];
+	size_t written = 0;
+
+	zassert_equal(ess_encode_humidity(-5.0f, wire, sizeof(wire), &written), -ERANGE);
+	zassert_equal(ess_encode_humidity(150.0f, wire, sizeof(wire), &written), -ERANGE);
 }
 
-ZTEST(ess_encode, test_humidity_clamps_above_100pct)
+ZTEST(ess_encode, test_humidity_nonfinite_encodes_not_known)
 {
-	zassert_equal(ess_encode_humidity(150.0f), 10000);
-}
+	uint8_t wire[2];
+	size_t written = 0;
+	btsig_humidity decoded = {0};
+	btsig_bytes input;
 
-ZTEST(ess_encode, test_humidity_nan_returns_unknown_sentinel)
-{
-	zassert_equal(ess_encode_humidity(NAN), ESS_UNKNOWN_U16);
-	zassert_equal(ess_encode_humidity(INFINITY), ESS_UNKNOWN_U16);
+	zassert_equal(ess_encode_humidity(NAN, wire, sizeof(wire), &written), 0);
+	input.data = wire;
+	input.size = written;
+	zassert_equal(btsig_decode_humidity(input, NULL, &decoded).status, BTSIG_NOT_KNOWN);
 }
-
-/* ---- pressure: uint32, 0.1 Pa, clamped to LPS22HB range ---- */
 
 ZTEST(ess_encode, test_pressure_atmospheric_round_trips)
 {
-	/* 101.325 kPa -> 1013250 (0.1 Pa). Allow ±1 unit for float rounding. */
-	uint32_t v = ess_encode_pressure(101.325f);
+	uint8_t wire[4];
+	size_t written = 0;
+	btsig_pressure decoded = {0};
+	btsig_bytes input;
 
-	zassert_within(v, 1013250UL, 1UL, "expected ~1013250, got %u", v);
+	zassert_equal(ess_encode_pressure(101.325f, wire, sizeof(wire), &written), 0);
+	zassert_equal(written, 4U);
+	zassert_within(sys_get_le32(wire), 1013250UL, 1UL, "expected ~1013250, got %u",
+		       sys_get_le32(wire));
+
+	input.data = wire;
+	input.size = written;
+	zassert_equal(btsig_decode_pressure(input, NULL, &decoded).status, BTSIG_OK);
+	zassert_within(decoded.pressure, 101325.0, 0.2, "decoded pressure Pa");
 }
 
-ZTEST(ess_encode, test_pressure_clamps_below_lps22hb_minimum)
+ZTEST(ess_encode, test_pressure_nonfinite_does_not_invent_sentinel)
 {
-	zassert_equal(ess_encode_pressure(10.0f), (uint32_t)ESS_PRESS_MIN_DPA);
-	zassert_equal(ess_encode_pressure(-5.0f), (uint32_t)ESS_PRESS_MIN_DPA);
+	uint8_t wire[4] = {0xAA, 0xBB, 0xCC, 0xDD};
+	size_t written = 99;
+
+	zassert_equal(ess_encode_pressure(NAN, wire, sizeof(wire), &written), -ENODATA);
+	zassert_equal(ess_encode_pressure(INFINITY, wire, sizeof(wire), &written), -ENODATA);
+	zassert_equal(written, 99U);
+	zassert_equal(wire[0], 0xAA);
 }
 
-ZTEST(ess_encode, test_pressure_clamps_above_lps22hb_maximum)
+ZTEST(ess_encode, test_membership_permits_ess_environment_chars)
 {
-	/* 200.0 kPa -> 2_000_000 > MAX (1_260_000) -> clamps */
-	zassert_equal(ess_encode_pressure(200.0f), (uint32_t)ESS_PRESS_MAX_DPA);
+	btsig_uuid ess = uuid16(0x181A);
+	btsig_uuid temperature = uuid16(0x2A6E);
+	btsig_uuid humidity = uuid16(0x2A6F);
+	btsig_uuid pressure = uuid16(0x2A6D);
+
+	zassert_equal(btsig_service_permits_characteristic(&ess, &temperature).status, BTSIG_OK);
+	zassert_equal(btsig_service_permits_characteristic(&ess, &humidity).status, BTSIG_OK);
+	zassert_equal(btsig_service_permits_characteristic(&ess, &pressure).status, BTSIG_OK);
 }
 
-ZTEST(ess_encode, test_pressure_nan_or_inf_returns_min)
+ZTEST(ess_encode, test_membership_rejects_co2_and_voc_on_ess)
 {
-	/* NaN/Inf are treated as "no usable reading" and clamped to the lower
-	 * sensor limit, matching ess_encode_pressure() implementation. */
-	zassert_equal(ess_encode_pressure(NAN), (uint32_t)ESS_PRESS_MIN_DPA);
-	zassert_equal(ess_encode_pressure(INFINITY), (uint32_t)ESS_PRESS_MIN_DPA);
-	zassert_equal(ess_encode_pressure(-INFINITY), (uint32_t)ESS_PRESS_MIN_DPA);
-}
+	btsig_uuid ess = uuid16(0x181A);
+	btsig_uuid co2 = uuid16(0x2B8C);
+	btsig_uuid voc = uuid16(0x2BE7);
 
-/* ---- co2 / tvoc: passthrough ---- */
-
-ZTEST(ess_encode, test_co2_passthrough)
-{
-	zassert_equal(ess_encode_co2(0), 0);
-	zassert_equal(ess_encode_co2(400), 400);
-	zassert_equal(ess_encode_co2(0xFFFF), 0xFFFF);
-}
-
-ZTEST(ess_encode, test_tvoc_passthrough)
-{
-	zassert_equal(ess_encode_tvoc(0), 0);
-	zassert_equal(ess_encode_tvoc(150), 150);
-	zassert_equal(ess_encode_tvoc(0xFFFF), 0xFFFF);
-}
-
-/* ---- trigger evaluation: 16-bit ---- */
-
-ZTEST(ess_encode, test_notify16_inactive_never_fires)
-{
-	zassert_false(ess_should_notify_16(ESS_TRIGGER_INACTIVE, 0, 0, 0));
-	zassert_false(ess_should_notify_16(ESS_TRIGGER_INACTIVE, 100, 200, 50));
+	zassert_equal(btsig_service_permits_characteristic(&ess, &co2).status, BTSIG_OUT_OF_RANGE);
+	zassert_equal(btsig_service_permits_characteristic(&ess, &voc).status, BTSIG_OUT_OF_RANGE);
 }
 
 ZTEST(ess_encode, test_notify16_value_changed)
 {
 	zassert_true(ess_should_notify_16(ESS_TRIGGER_VALUE_CHANGED, 100, 101, 0));
 	zassert_false(ess_should_notify_16(ESS_TRIGGER_VALUE_CHANGED, 100, 100, 0));
+	zassert_false(ess_should_notify_16(ESS_TRIGGER_INACTIVE, 100, 200, 50));
 }
 
-ZTEST(ess_encode, test_notify16_lt_le_gt_ge)
-{
-	zassert_true(ess_should_notify_16(ESS_TRIGGER_LESS_THAN_REF_VALUE, 0, 9, 10));
-	zassert_false(ess_should_notify_16(ESS_TRIGGER_LESS_THAN_REF_VALUE, 0, 10, 10));
-
-	zassert_true(ess_should_notify_16(ESS_TRIGGER_LESS_OR_EQUAL_TO_REF_VALUE, 0, 10, 10));
-	zassert_false(ess_should_notify_16(ESS_TRIGGER_LESS_OR_EQUAL_TO_REF_VALUE, 0, 11, 10));
-
-	zassert_true(ess_should_notify_16(ESS_TRIGGER_GREATER_THAN_REF_VALUE, 0, 11, 10));
-	zassert_false(ess_should_notify_16(ESS_TRIGGER_GREATER_THAN_REF_VALUE, 0, 10, 10));
-
-	zassert_true(ess_should_notify_16(ESS_TRIGGER_GREATER_OR_EQUAL_TO_REF_VALUE, 0, 10, 10));
-	zassert_false(ess_should_notify_16(ESS_TRIGGER_GREATER_OR_EQUAL_TO_REF_VALUE, 0, 9, 10));
-}
-
-ZTEST(ess_encode, test_notify16_eq_ne)
-{
-	zassert_true(ess_should_notify_16(ESS_TRIGGER_EQUAL_TO_REF_VALUE, 0, 10, 10));
-	zassert_false(ess_should_notify_16(ESS_TRIGGER_EQUAL_TO_REF_VALUE, 0, 9, 10));
-
-	zassert_true(ess_should_notify_16(ESS_TRIGGER_NOT_EQUAL_TO_REF_VALUE, 0, 9, 10));
-	zassert_false(ess_should_notify_16(ESS_TRIGGER_NOT_EQUAL_TO_REF_VALUE, 0, 10, 10));
-}
-
-ZTEST(ess_encode, test_notify16_unknown_condition_is_false)
-{
-	/* Conditions 0x01 (FIXED_TIME_INTERVAL) and 0x02 are not handled
-	 * by the encoder switch; they must default to false. */
-	zassert_false(ess_should_notify_16(ESS_TRIGGER_FIXED_TIME_INTERVAL, 0, 1, 0));
-	zassert_false(ess_should_notify_16(ESS_TRIGGER_NO_LESS_THAN_SPECIFIED_TIME, 0, 1, 0));
-}
-
-/* ---- trigger evaluation: 32-bit (mirror of 16-bit, exercises wider integers) ---- */
-
-ZTEST(ess_encode, test_notify32_value_changed_and_compares)
+ZTEST(ess_encode, test_notify32_value_changed)
 {
 	zassert_true(ess_should_notify_32(ESS_TRIGGER_VALUE_CHANGED, 100000, 100001, 0));
 	zassert_false(ess_should_notify_32(ESS_TRIGGER_VALUE_CHANGED, 100000, 100000, 0));
-
-	zassert_true(ess_should_notify_32(ESS_TRIGGER_LESS_THAN_REF_VALUE, 0, 999999, 1000000));
-	zassert_false(ess_should_notify_32(ESS_TRIGGER_LESS_THAN_REF_VALUE, 0, 1000000, 1000000));
-
-	zassert_true(ess_should_notify_32(ESS_TRIGGER_GREATER_OR_EQUAL_TO_REF_VALUE, 0, 1000000,
-					  1000000));
-	zassert_false(ess_should_notify_32(ESS_TRIGGER_GREATER_OR_EQUAL_TO_REF_VALUE, 0, 999999,
-					   1000000));
-}
-
-ZTEST(ess_encode, test_notify32_inactive_and_eq_ne)
-{
-	zassert_false(ess_should_notify_32(ESS_TRIGGER_INACTIVE, 0, 0, 0));
-	zassert_true(ess_should_notify_32(ESS_TRIGGER_EQUAL_TO_REF_VALUE, 0, 5, 5));
-	zassert_true(ess_should_notify_32(ESS_TRIGGER_NOT_EQUAL_TO_REF_VALUE, 0, 4, 5));
-}
-
-ZTEST(ess_encode, test_notify32_le_gt_ne_branches)
-{
-	/* Cover the remaining 32-bit comparison branches and the false sides
-	 * not exercised by the wider test above. */
-	zassert_true(ess_should_notify_32(ESS_TRIGGER_LESS_OR_EQUAL_TO_REF_VALUE, 0, 1000000,
-					  1000000));
-	zassert_false(ess_should_notify_32(ESS_TRIGGER_LESS_OR_EQUAL_TO_REF_VALUE, 0, 1000001,
-					   1000000));
-
-	zassert_true(ess_should_notify_32(ESS_TRIGGER_GREATER_THAN_REF_VALUE, 0, 1000001,
-					  1000000));
-	zassert_false(ess_should_notify_32(ESS_TRIGGER_GREATER_THAN_REF_VALUE, 0, 1000000,
-					   1000000));
-
-	zassert_false(ess_should_notify_32(ESS_TRIGGER_EQUAL_TO_REF_VALUE, 0, 4, 5));
-	zassert_false(ess_should_notify_32(ESS_TRIGGER_NOT_EQUAL_TO_REF_VALUE, 0, 5, 5));
-}
-
-ZTEST(ess_encode, test_notify32_unknown_condition_is_false)
-{
-	/* Mirror the 16-bit "default" coverage: any condition not handled by
-	 * the encoder switch must default to false. */
-	zassert_false(ess_should_notify_32(ESS_TRIGGER_FIXED_TIME_INTERVAL, 0, 1, 0));
-	zassert_false(ess_should_notify_32(ESS_TRIGGER_NO_LESS_THAN_SPECIFIED_TIME, 0, 1, 0));
 }

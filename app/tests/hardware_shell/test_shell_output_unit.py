@@ -32,23 +32,17 @@ CONNECT = "simulated GATT connect (count=1)\n"
 DISCONNECT = "simulated GATT disconnect (count=0)\n"
 POLL = """--- poll 1/1 ---
 temp wire [2]: b6 07
-  decoded: 1974 (19.74 C)
+  decoded: 19.74 C
 humidity wire [2]: 88 13
-  decoded: 5000 (50.00 %)
+  decoded: 50.00 %
 pressure wire [4]: 92 65 0c 00
-  decoded: 812434 (812.43 hPa)
+  decoded: 81243.4 Pa (812.43 hPa)
 battery cache: 88% charging=no
-co2 wire [2]: ff ff
-  decoded: 0xFFFF (unknown)
-tvoc wire [2]: ff ff
-  decoded: 0xFFFF (unknown)
 """
 CCS811 = "ready=no enabled=yes idle=no ble_connected=yes await_1s=no mode=2 cond_ms=1190000\n"
 ESS = """temp known=yes notify=yes value=1974
 humidity known=yes notify=no value=5000
 pressure known=yes notify=no value=1013250
-co2 known=yes notify=no value=65535
-tvoc known=yes notify=no value=65535
 """
 CCC_ON = "temp CCC notify on\n"
 UNKNOWN = "unknown characteristic 'bogon'\n"
@@ -67,7 +61,7 @@ def test_parse_connect_disconnect_counts() -> None:
 
 def test_parse_poll_wires_and_battery() -> None:
     reads = parse_wire_reads(POLL)
-    assert [read.name for read in reads] == ["temp", "humidity", "pressure", "co2", "tvoc"]
+    assert [read.name for read in reads] == ["temp", "humidity", "pressure"]
     assert reads[0].nbytes == 2
     assert reads[0].hex_bytes == bytes.fromhex("b6 07")
     level, charging = parse_battery(POLL)
@@ -85,7 +79,7 @@ def test_parse_ccs811_and_ess_and_ccc() -> None:
     assert ccs811.mode == 2
     ess = parse_ess_status(ESS)
     assert ess["temp"].notify is True
-    assert ess["co2"].value == 65535
+    assert ess["pressure"].value == 1013250
     char, enabled = parse_ccc(CCC_ON)
     assert char == "temp"
     assert enabled is True

@@ -48,9 +48,3 @@ def test_ble_gatt_sensor_reads(dut: "DeviceAdapter"):
 	assert 26_000.0 <= snapshot.pressure_pa <= 126_000.0
 	assert 0 <= snapshot.battery_percent <= 100
 	assert snapshot.uptime_seconds >= 0
-
-	co2_unknown = snapshot.co2_ppm == 0xFFFF
-	tvoc_unknown = snapshot.tvoc_ppb == 0xFFFF
-
-	assert co2_unknown or 400 <= float(snapshot.co2_ppm) <= 5000
-	assert tvoc_unknown or 0 <= snapshot.tvoc_ppb <= 65534
