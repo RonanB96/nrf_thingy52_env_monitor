@@ -175,6 +175,13 @@ static bool change_index_is_available(uint16_t candidate)
 	return (candidate != ess_change_index) && !change_index_recently_used(candidate);
 }
 
+static void reset_ess_change_index_state(void)
+{
+	ess_change_index = 0;
+	change_index_history_count = 0;
+	memset(change_index_history, 0, sizeof(change_index_history));
+}
+
 static void remember_change_index(uint16_t value)
 {
 	uint8_t i;
@@ -589,6 +596,7 @@ int ble_advertiser_init(void)
 
 	LOG_INF("Initializing BLE advertiser");
 
+	reset_ess_change_index_state();
 	ess_change_index = next_change_index();
 	remember_change_index(ess_change_index);
 

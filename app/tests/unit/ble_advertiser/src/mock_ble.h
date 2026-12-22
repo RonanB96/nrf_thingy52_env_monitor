@@ -10,6 +10,7 @@
 #include <zephyr/bluetooth/bluetooth.h>
 #include <zephyr/bluetooth/conn.h>
 #include <zephyr/drivers/hwinfo.h>
+#include <stdbool.h>
 #include <stdint.h>
 
 DECLARE_FAKE_VALUE_FUNC(int, bt_enable, bt_ready_cb_t);
@@ -31,7 +32,8 @@ int mock_ble_enable_success(bt_ready_cb_t cb);
 int mock_ble_enable_failure(bt_ready_cb_t cb);
 ssize_t mock_hwinfo_zero_id(uint8_t *buf, size_t length);
 void mock_rand_set_seq(const uint32_t *values, size_t count);
-uint32_t mock_rand_call_count(void);
+void mock_rand_enable_seq(bool enable);
+uint32_t mock_rand_seq_draw_count(void);
 void mock_ble_reset(void);
 
 #endif /* MOCK_BLE_H_ */

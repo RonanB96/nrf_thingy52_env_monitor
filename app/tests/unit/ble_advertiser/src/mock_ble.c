@@ -18,13 +18,15 @@
 #include "mock_ble.h"
 
 #define MOCK_RAND_SEQ_CAPACITY 32U
-#define MOCK_RAND_AUTO_START   1U
+/* Auto draws stay outside the scripted Change Index set (0x0001..0x0004, 0x00AA). */
+#define MOCK_RAND_AUTO_START   0x8000U
 
 static uint32_t mock_rand_seq[MOCK_RAND_SEQ_CAPACITY];
 static size_t mock_rand_seq_len;
 static size_t mock_rand_seq_pos;
 static uint32_t mock_rand_auto;
-static uint32_t mock_rand_calls;
+static uint32_t mock_rand_seq_draws;
+static bool mock_rand_seq_active;
 
 DEFINE_FAKE_VALUE_FUNC(int, bt_enable, bt_ready_cb_t);
 DEFINE_FAKE_VALUE_FUNC(int, bt_le_adv_start, const struct bt_le_adv_param *, const struct bt_data *,
@@ -74,13 +76,13 @@ void __wrap_z_impl_sys_rand_get(void *dst, size_t len)
 	uint32_t value;
 	size_t copy_len;
 
-	mock_rand_calls++;
 	if (dst == NULL || len == 0U) {
 		return;
 	}
 
-	if (mock_rand_seq_pos < mock_rand_seq_len) {
+	if (mock_rand_seq_active && (mock_rand_seq_pos < mock_rand_seq_len)) {
 		value = mock_rand_seq[mock_rand_seq_pos++];
+		mock_rand_seq_draws++;
 	} else {
 		value = mock_rand_auto++;
 	}
@@ -96,6 +98,7 @@ void mock_rand_set_seq(const uint32_t *values, size_t count)
 	if (values == NULL) {
 		mock_rand_seq_len = 0U;
 		mock_rand_seq_pos = 0U;
+		mock_rand_seq_active = false;
 		return;
 	}
 	if (n > MOCK_RAND_SEQ_CAPACITY) {
@@ -104,11 +107,18 @@ void mock_rand_set_seq(const uint32_t *values, size_t count)
 	memcpy(mock_rand_seq, values, n * sizeof(uint32_t));
 	mock_rand_seq_len = n;
 	mock_rand_seq_pos = 0U;
+	mock_rand_seq_draws = 0U;
+	mock_rand_seq_active = true;
 }
 
-uint32_t mock_rand_call_count(void)
+void mock_rand_enable_seq(bool enable)
 {
-	return mock_rand_calls;
+	mock_rand_seq_active = enable;
+}
+
+uint32_t mock_rand_seq_draw_count(void)
+{
+	return mock_rand_seq_draws;
 }
 
 static void mock_rand_reset(void)
@@ -116,7 +126,8 @@ static void mock_rand_reset(void)
 	mock_rand_seq_len = 0U;
 	mock_rand_seq_pos = 0U;
 	mock_rand_auto = MOCK_RAND_AUTO_START;
-	mock_rand_calls = 0U;
+	mock_rand_seq_draws = 0U;
+	mock_rand_seq_active = false;
 }
 
 /* Default custom_fake for bt_enable: invoke the ready callback synchronously
