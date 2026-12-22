@@ -33,6 +33,10 @@ target_include_directories(app PRIVATE
 
 target_link_libraries(app PRIVATE app_test_mocks)
 
+# native_sim already provides z_impl_sys_rand_get in random_entropy_device.c.
+# Wrap it so tests can script draws without a second definition.
+zephyr_ld_options(-Wl,--wrap=z_impl_sys_rand_get)
+
 # ble_advertiser.c uses snprintf via <stdio.h> indirectly through Zephyr's
 # default libc auto-include chain. Under CONFIG_EXTERNAL_LIBC=y on the
 # unit-test target, that chain doesn't fire, so force-include stdio.h

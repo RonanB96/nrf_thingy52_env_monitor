@@ -387,9 +387,9 @@ ZTEST(ble_advertiser, test_change_index_keeps_drawing_after_collisions)
 	assert_index_not_recent(parsed.change_index);
 	zassert_equal(parsed.change_index, TEST_INDEX_FRESH,
 		      "Change Index should be the first unused draw after collisions");
-	zassert_equal(z_impl_sys_rand_get_fake.call_count, seq_len,
+	zassert_equal(mock_rand_call_count(), seq_len,
 		      "must keep drawing past the old eight-try cap, got %u",
-		      (unsigned)z_impl_sys_rand_get_fake.call_count);
+		      (unsigned)mock_rand_call_count());
 }
 
 ZTEST_SUITE(ble_advertiser, NULL, NULL, test_setup, NULL, NULL);
