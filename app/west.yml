@@ -53,7 +53,7 @@ manifest:
     - name: bluetooth-sig-python
       remote: ronan
       path: modules/lib/bluetooth-sig-python
-      revision: cf3677fc59ead501032b46f8bb019379eec1d510
+      revision: d085ae2379224a9c288bd04b0442d96d0d9416b0
       submodules: true
 
   self:
