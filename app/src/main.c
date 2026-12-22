@@ -16,6 +16,7 @@
 #include "ess_service.h"
 #include "sensor_manager.h"
 #include "uptime_service.h"
+#include "vendor_aq_service.h"
 #include "device_naming.h"
 #include "board.h"
 
@@ -23,6 +24,19 @@ LOG_MODULE_REGISTER(main, CONFIG_LOG_DEFAULT_LEVEL);
 
 static const uint32_t BOARD_INIT_DELAY_MS = 500U;     /* Allow GPIO hog driver to initialize */
 static const uint32_t BT_STACK_READY_DELAY_MS = 100U; /* Delay waiting for BT stack ready */
+
+/* sensor_manager keeps a single callback. ESS registers first; this replaces it
+ * so both ESS and the vendor air-quality service receive the same sample.
+ */
+static void sensor_gatt_callback(const struct sensor_data *data)
+{
+	if (data == NULL) {
+		return;
+	}
+
+	(void)ess_service_update(data);
+	(void)vendor_aq_service_update(data);
+}
 
 int main(void)
 {
@@ -95,6 +109,20 @@ int main(void)
 	}
 	LOG_INF("Environmental Sensing Service initialized");
 
+	LOG_DBG("Initializing vendor air-quality GATT service");
+	ret = vendor_aq_service_init();
+	if (ret) {
+		LOG_ERR("Vendor air-quality service initialization failed: %d", ret);
+		return ret;
+	}
+	LOG_INF("Vendor air-quality GATT service initialized");
+
+	ret = sensor_manager_register_callback(sensor_gatt_callback);
+	if (ret) {
+		LOG_ERR("Failed to register GATT sensor callback: %d", ret);
+		return ret;
+	}
+
 	/* Arm the sensor manager. All sensor sampling is gated on a GATT client
 	 * being connected (see sensor_manager_on_connected()).
 	 */
@@ -131,6 +159,11 @@ int main(void)
 	ret = ess_service_update(&sensor_data);
 	if (ret != 0) {
 		LOG_WRN("Failed to seed ESS from boot sample: %d", ret);
+	}
+
+	ret = vendor_aq_service_update(&sensor_data);
+	if (ret != 0) {
+		LOG_WRN("Failed to seed vendor air-quality from boot sample: %d", ret);
 	}
 
 	/* Small delay to ensure Bluetooth stack is ready */

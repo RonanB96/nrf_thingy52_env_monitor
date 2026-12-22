@@ -23,6 +23,8 @@ target_sources(app PRIVATE
 	src/ble_battery_service.c
 	src/ess_service.c
 	src/ess_encode.c
+	src/vendor_aq_service.c
+	src/vendor_aq_encode.c
 	src/uptime_service.c
 	src/device_naming.c
 	)
