@@ -18,242 +18,99 @@
 #include <zephyr/logging/log.h>
 #include <zephyr/sys/byteorder.h>
 
+#include "btsig/descriptors/characteristic_user_description.h"
+#include "btsig/descriptors/client_characteristic_configuration.h"
+#include "btsig/descriptors/es_measurement.h"
+#include "btsig/descriptors/es_trigger_setting.h"
+#include "btsig/descriptors/valid_range.h"
+#include "btsig/humidity.h"
+#include "btsig/pressure.h"
+#include "btsig/service_membership/service_membership.h"
+#include "btsig/temperature.h"
+#include "btsig/types/uuid.h"
 #include "ess_encode.h"
 #include "ess_service.h"
 #include "sensor_manager.h"
 
 LOG_MODULE_REGISTER(ess_service, CONFIG_LOG_DEFAULT_LEVEL);
 
-/* ESS Measurement Descriptor – Sampling Functions - Bluetooth SIG standard */
-enum ess_sampling_func {
-	ESS_SAMPLING_UNSPECIFIED = 0x00,
-	ESS_SAMPLING_INSTANTANEOUS = 0x01,
-	ESS_SAMPLING_ARITHMETIC_MEAN = 0x02,
-	ESS_SAMPLING_RMS = 0x03,
-	ESS_SAMPLING_MAXIMUM = 0x04,
-	ESS_SAMPLING_MINIMUM = 0x05,
-	ESS_SAMPLING_ACCUMULATED = 0x06,
-	ESS_SAMPLING_COUNT = 0x07,
-};
+#define ESS_TEMP_WIRE_LEN    2U
+#define ESS_HUM_WIRE_LEN     2U
+#define ESS_PRESS_WIRE_LEN   4U
+#define ESS_MEAS_WIRE_LEN    11U
+#define ESS_RANGE_U16_LEN    4U
+#define ESS_RANGE_U32_LEN    8U
+#define ESS_TRIGGER_WIRE_LEN 8U
+#define ESS_CUD_WIRE_LEN     32U
+#define ESS_CCC_WIRE_LEN     2U
+#define ESS_CHAR_WIRE_MAX    4U
 
-/* ES Measurement Descriptor - Applications - Bluetooth SIG standard */
-enum ess_application {
-	ESS_APP_UNSPECIFIED = 0x00,
-	ESS_APP_AIR = 0x01,
-	ESS_APP_OUTDOOR = 0x13,
-	ESS_APP_INDOOR = 0x14,
-};
-
-_Static_assert((int)ESS_TRIGGER_NOT_EQUAL_TO_REF_VALUE <= UINT8_MAX,
-	       "ess_trigger_condition must fit in uint8_t for BLE wire format");
-_Static_assert((int)ESS_SAMPLING_COUNT <= UINT8_MAX,
-	       "ess_sampling_func must fit in uint8_t for BLE wire format");
-_Static_assert((int)ESS_APP_INDOOR <= UINT8_MAX,
-	       "ess_application must fit in uint8_t for BLE wire format");
-
-/* Sensor valid ranges (wire-format). Authoritative copies live in ess_encode.h. */
-#define TEMP_LOWER_LIMIT     ESS_TEMP_MIN_E_2C
-#define TEMP_UPPER_LIMIT     ESS_TEMP_MAX_E_2C
-#define HUMIDITY_LOWER_LIMIT ESS_HUM_MIN_E_2PCT
-#define HUMIDITY_UPPER_LIMIT ESS_HUM_MAX_E_2PCT
-#define PRESSURE_LOWER_LIMIT ESS_PRESS_MIN_DPA
-#define PRESSURE_UPPER_LIMIT ESS_PRESS_MAX_DPA
-#define CO2_LOWER_LIMIT      400U   /* 400 ppm (CCS811 floor) */
-#define CO2_UPPER_LIMIT      5000U  /* 5000 ppm (CCS811 ceiling) */
-#define TVOC_LOWER_LIMIT     0U     /* 0 ppb */
-#define TVOC_UPPER_LIMIT     32767U /* CCS811 advertised range */
-
-/* Environmental Sensing Service measurements - Bluetooth SIG ESS Standard */
-struct es_measurement {
-	uint16_t flags; /* Reserved for Future Use - always 0x0000 per SIG spec */
-	enum ess_sampling_func sampling_func; /* Sampling Function field:
-					       * ESS_SAMPLING_UNSPECIFIED    = 0x00
-					       * ESS_SAMPLING_INSTANTANEOUS  = 0x01
-					       * ESS_SAMPLING_ARITHMETIC_MEAN = 0x02
-					       * ESS_SAMPLING_RMS            = 0x03
-					       * ESS_SAMPLING_MAXIMUM        = 0x04
-					       * ESS_SAMPLING_MINIMUM        = 0x05
-					       * ESS_SAMPLING_ACCUMULATED    = 0x06
-					       * ESS_SAMPLING_COUNT          = 0x07 */
-	uint32_t meas_period; /* Measurement Period - time in seconds over which sampling occurs:
-			       * 0x000000 = Not applicable (for instantaneous measurements)
-			       * 0x000001-0xFFFFFF = Period in seconds (1 sec to ~194 days) */
-	uint32_t update_interval;         /* Update Interval - time in seconds between measurements:
-					   * 0x000000 = Not applicable (for on-demand/event-driven updates)
-					   * 0x000001-0xFFFFFF = Interval in seconds (1 sec to ~194 days) */
-	enum ess_application application; /* Application field:
-					   * ESS_APP_UNSPECIFIED = 0x00
-					   * ESS_APP_AIR         = 0x01
-					   * ESS_APP_OUTDOOR     = 0x13
-					   * ESS_APP_INDOOR      = 0x14 */
-	uint8_t meas_uncertainty; /* Measurement Uncertainty - accuracy/precision information:
-				   * Expressed in same units as the measurement
-				   * Represents ± uncertainty range (e.g., ±0.5°C = 0x32 for temp)
-				   */
-};
-
-/* Sensor data structures */
-struct ess_sensor {
-	int32_t value;       /* Current sensor value - stored in characteristic's native units:
-			      * Temperature: 0.01°C resolution (2000 = 20.00°C)
-			      * Humidity: 0.01% resolution (5000 = 50.00%)
-			      * Pressure: 0.1 Pa resolution (101325 = 1013.25 hPa)
-			      * CO2: 1 ppm resolution (400 = 400 ppm)
-			      * TVOC: 1 ppb resolution (0 = 0 ppb) */
-	int32_t lower_limit; /* Valid Range Lower Limit - minimum acceptable value */
-	int32_t upper_limit; /* Valid Range Upper Limit - maximum acceptable value */
-	enum ess_trigger_condition condition; /* Trigger Setting Condition:
-					       * ESS_TRIGGER_INACTIVE
-					       * ESS_TRIGGER_VALUE_CHANGED
-					       * ESS_TRIGGER_LESS_THAN_REF_VALUE
-					       * ESS_TRIGGER_GREATER_THAN_REF_VALUE
-					       * etc. (see enum ess_trigger_condition) */
-	int32_t ref_val; /* Trigger Setting Reference Value - comparison value for conditional
-			    triggers */
-	struct es_measurement
-		meas;        /* ES Measurement Descriptor - describes how measurement is obtained */
-	bool notify_enabled; /* Client Characteristic Configuration - true if client enabled
-				notifications */
-	bool value_known;    /* True once the cached value came from a validated sensor reading. */
-};
-
-/* ESS sensors state */
-
-/* Measurement uncertainty values (used in static initializers, must be #define or enum -- not
- * static const -- for file-scope struct initialization in C). */
-#define ESS_TEMP_UNCERTAINTY  0x32U /* 50 x 0.01°C = ±0.50°C */
-#define ESS_HUM_UNCERTAINTY   0x32U /* 50 x 0.01% = ±0.50%RH */
-#define ESS_PRESS_UNCERTAINTY 0x96U /* 150 x 0.1 Pa = ±15.0 Pa */
-#define ESS_CO2_UNCERTAINTY   0x64U /* 100 ppm */
-#define ESS_TVOC_UNCERTAINTY  0x32U /* 50 ppb */
-
-#define ESS_PRESS_MIN_KPA 26.0f
-#define ESS_TEMP_MIN_C    ((float)ESS_TEMP_MIN_E_2C / 100.0f)
-#define ESS_TEMP_MAX_C    ((float)ESS_TEMP_MAX_E_2C / 100.0f)
+/* SIG allowed ranges for Temperature and Humidity. Pressure uses the LPS22HB
+ * operating window; Pressure YAML defines no allowed range.
+ */
+#define ESS_TEMP_MIN_C    (-273.15f)
+#define ESS_TEMP_MAX_C    327.67f
 #define ESS_HUM_MIN_PCT   0.0f
-#define ESS_HUM_MAX_PCT   ((float)ESS_HUM_MAX_E_2PCT / 100.0f)
+#define ESS_HUM_MAX_PCT   100.0f
+#define ESS_PRESS_MIN_KPA 26.0f
 #define ESS_PRESS_MAX_KPA 126.0f
+#define ESS_PRESS_MIN_PA  26000.0
+#define ESS_PRESS_MAX_PA  126000.0
+
+struct ess_sensor {
+	uint8_t wire[ESS_CHAR_WIRE_MAX];
+	uint8_t wire_len;
+	uint8_t meas_wire[ESS_MEAS_WIRE_LEN];
+	uint8_t meas_len;
+	uint8_t range_wire[ESS_RANGE_U32_LEN];
+	uint8_t range_len;
+	uint8_t trigger_wire[ESS_TRIGGER_WIRE_LEN];
+	uint8_t trigger_len;
+	uint8_t cud_wire[ESS_CUD_WIRE_LEN];
+	uint8_t cud_len;
+	enum ess_trigger_condition condition;
+	int32_t ref_val;
+	bool notify_enabled;
+	bool value_known;
+};
 
 static const float ess_log_press_kpa_to_hpa = 10.0f;
 
 static struct ess_sensor temperature_sensor = {
-	.value = ESS_UNKNOWN_S16,
-	.lower_limit = TEMP_LOWER_LIMIT,
-	.upper_limit = TEMP_UPPER_LIMIT,
 	.condition = ESS_TRIGGER_VALUE_CHANGED,
-	.ref_val = 0,
-	.meas =
-		{
-			.flags = 0,
-			.sampling_func = ESS_SAMPLING_INSTANTANEOUS,
-			.meas_period = 0x00,     /* On-demand readings */
-			.update_interval = 0x00, /* No fixed interval - read on demand */
-			.application = ESS_APP_INDOOR,
-			.meas_uncertainty = ESS_TEMP_UNCERTAINTY, /* ±0.50°C in 0.01°C units (50) */
-		},
-	.notify_enabled = false,
-	.value_known = false,
 };
-
 static struct ess_sensor humidity_sensor = {
-	.value = ESS_UNKNOWN_U16,
-	.lower_limit = HUMIDITY_LOWER_LIMIT,
-	.upper_limit = HUMIDITY_UPPER_LIMIT,
 	.condition = ESS_TRIGGER_VALUE_CHANGED,
-	.ref_val = 0,
-	.meas =
-		{
-			.flags = 0,
-			.sampling_func = ESS_SAMPLING_INSTANTANEOUS,
-			.meas_period = 0x00,     /* On-demand readings */
-			.update_interval = 0x00, /* No fixed interval - read on demand */
-			.application = ESS_APP_INDOOR,
-			.meas_uncertainty = ESS_HUM_UNCERTAINTY, /* ±0.50%RH in 0.01% units (50) */
-		},
-	.notify_enabled = false,
-	.value_known = false,
 };
-
 static struct ess_sensor pressure_sensor = {
-	.value = 0,
-	.lower_limit = PRESSURE_LOWER_LIMIT,
-	.upper_limit = PRESSURE_UPPER_LIMIT,
 	.condition = ESS_TRIGGER_VALUE_CHANGED,
-	.ref_val = 0,
-	.meas =
-		{
-			.flags = 0,
-			.sampling_func = ESS_SAMPLING_INSTANTANEOUS,
-			.meas_period = 0x00,     /* On-demand readings */
-			.update_interval = 0x00, /* No fixed interval - read on demand */
-			.application = ESS_APP_INDOOR,
-			.meas_uncertainty =
-				ESS_PRESS_UNCERTAINTY, /* ±15.0 Pa in 0.1 Pa units (150
-							* 0.1 Pa = 15.0 Pa = 0.15 hPa) */
-		},
-	.notify_enabled = false,
-	.value_known = false,
 };
 
-static struct ess_sensor co2_sensor = {
-	.value = ESS_UNKNOWN_U16, /* 0xFFFF - value not known (BT SIG) until CCS811 warmed up */
-	.lower_limit = CO2_LOWER_LIMIT,
-	.upper_limit = CO2_UPPER_LIMIT,
-	.condition = ESS_TRIGGER_VALUE_CHANGED,
-	.ref_val = 0,
-	.meas =
-		{
-			.flags = 0,
-			.sampling_func = ESS_SAMPLING_INSTANTANEOUS,
-			.meas_period = 0x00,     /* On-demand readings - no averaging period */
-			.update_interval = 0x00, /* No fixed interval - read on demand */
-			.application = ESS_APP_AIR,
-			.meas_uncertainty = ESS_CO2_UNCERTAINTY, /* ±100 ppm (typical for CCS811) */
-		},
-	.notify_enabled = false,
-	.value_known = false,
-};
+static bool ess_initialized;
 
-static struct ess_sensor tvoc_sensor = {
-	.value = ESS_UNKNOWN_U16, /* 0xFFFF - value not known (BT SIG) until CCS811 warmed up */
-	.lower_limit = TVOC_LOWER_LIMIT,
-	.upper_limit = TVOC_UPPER_LIMIT,
-	.condition = ESS_TRIGGER_VALUE_CHANGED,
-	.ref_val = 0,
-	.meas =
-		{
-			.flags = 0,
-			.sampling_func = ESS_SAMPLING_INSTANTANEOUS,
-			.meas_period = 0x00,     /* On-demand readings - no averaging period */
-			.update_interval = 0x00, /* No fixed interval - read on demand */
-			.application = ESS_APP_AIR,
-			.meas_uncertainty =
-				ESS_TVOC_UNCERTAINTY, /* ±50 ppb (reasonable for TVOC sensor) */
-		},
-	.notify_enabled = false,
-	.value_known = false,
-};
-
-static bool ess_initialized = false;
-
-/* GATT attribute indices for characteristics */
 enum ess_char_attr_idx {
-	ESS_ATTR_IDX_TEMPERATURE = 1, /* Temperature characteristic */
-	ESS_ATTR_IDX_HUMIDITY = 7,    /* Humidity characteristic */
-	ESS_ATTR_IDX_PRESSURE = 13,   /* Pressure characteristic */
-	ESS_ATTR_IDX_CO2 = 19,        /* CO2 characteristic */
-	ESS_ATTR_IDX_TVOC = 25,       /* TVOC characteristic */
+	ESS_ATTR_IDX_TEMPERATURE = 1,
+	ESS_ATTR_IDX_HUMIDITY = 8,
+	ESS_ATTR_IDX_PRESSURE = 15,
 };
 
-/* ESS sensor conversion scale factors and conditioning constants */
-static const uint32_t ESS_INT16_MASK = 0xFFFFU;          /* Mask for int16_t range */
-static const int64_t CCS811_CONDITIONING_MS = 1200000LL; /* 20-minute conditioning */
-static const int64_t ESS_MS_PER_SEC = 1000LL;            /* Milliseconds per second */
-
-/* Helper functions */
-static void invalidate_sensor(struct ess_sensor *sensor)
+static btsig_uuid ess_uuid16(uint16_t value)
 {
-	sensor->value_known = false;
+	btsig_uuid uuid = {
+		.kind = BTSIG_UUID_KIND_16,
+	};
+
+	uuid.as.u16 = value;
+	return uuid;
+}
+
+static bool ess_membership_permits(uint16_t characteristic_uuid)
+{
+	btsig_uuid service = ess_uuid16(BT_UUID_ESS_VAL);
+	btsig_uuid characteristic = ess_uuid16(characteristic_uuid);
+	btsig_error err = btsig_service_permits_characteristic(&service, &characteristic);
+
+	return err.status == BTSIG_OK;
 }
 
 static ssize_t ess_att_error_from_errno(int err)
@@ -283,241 +140,423 @@ static bool ess_pressure_in_range(float pressure_kpa)
 	       pressure_kpa <= ESS_PRESS_MAX_KPA;
 }
 
-static bool ess_co2_in_range(uint16_t co2_ppm)
+static int encode_user_description(const char *text, struct ess_sensor *sensor)
 {
-	return co2_ppm >= CO2_LOWER_LIMIT && co2_ppm <= CO2_UPPER_LIMIT;
-}
+	btsig_characteristic_user_description value = {0};
+	btsig_error err;
+	size_t written = 0;
+	size_t len = strlen(text);
 
-static bool ess_tvoc_in_range(uint16_t tvoc_ppb)
-{
-	return tvoc_ppb >= TVOC_LOWER_LIMIT && tvoc_ppb <= TVOC_UPPER_LIMIT;
-}
-
-static ssize_t read_u16(struct bt_conn *conn, const struct bt_gatt_attr *attr, void *buf,
-			uint16_t len, uint16_t offset)
-{
-	const int32_t *value_ptr = attr->user_data;
-
-	/* Trigger fresh sensor reading based on which characteristic is being read */
-	if (value_ptr == &temperature_sensor.value || value_ptr == &humidity_sensor.value) {
-		struct sensor_data fresh_data;
-		bool reading_temperature = (value_ptr == &temperature_sensor.value);
-		bool reading_humidity = (value_ptr == &humidity_sensor.value);
-		int ret;
-
-		/* Temperature or Humidity - trigger fresh temp/humidity sensor update */
-		ret = sensor_manager_update_selective(SENSOR_TEMP_HUMIDITY);
-		if (ret != 0) {
-			LOG_WRN("Failed to trigger temp/humidity update: %d", ret);
-			invalidate_sensor(reading_temperature ? &temperature_sensor
-							      : &humidity_sensor);
-			return ess_att_error_from_errno(ret);
-		}
-
-		ret = sensor_manager_get_data(&fresh_data);
-		if (ret != 0) {
-			LOG_WRN("Failed to fetch temp/humidity data: %d", ret);
-			invalidate_sensor(reading_temperature ? &temperature_sensor
-							      : &humidity_sensor);
-			return ess_att_error_from_errno(ret);
-		}
-
-		if (SENSOR_DATA_IS_VALID(&fresh_data, SENSOR_TEMPERATURE)) {
-			if (!ess_temperature_in_range(fresh_data.temperature)) {
-				LOG_ERR("Temperature %.2f out of range",
-					(double)fresh_data.temperature);
-				invalidate_sensor(&temperature_sensor);
-				if (reading_temperature) {
-					return ess_att_error_from_errno(-ERANGE);
-				}
-			} else {
-				temperature_sensor.value =
-					(int32_t)ess_encode_temperature(fresh_data.temperature);
-				temperature_sensor.value_known = true;
-			}
-		} else {
-			invalidate_sensor(&temperature_sensor);
-			if (reading_temperature) {
-				return ess_att_error_from_errno(-ENODATA);
-			}
-		}
-
-		if (SENSOR_DATA_IS_VALID(&fresh_data, SENSOR_HUMIDITY)) {
-			if (!ess_humidity_in_range(fresh_data.humidity)) {
-				LOG_ERR("Humidity %.2f out of range", (double)fresh_data.humidity);
-				invalidate_sensor(&humidity_sensor);
-				if (reading_humidity) {
-					return ess_att_error_from_errno(-ERANGE);
-				}
-			} else {
-				humidity_sensor.value =
-					(int32_t)ess_encode_humidity(fresh_data.humidity);
-				humidity_sensor.value_known = true;
-			}
-		} else {
-			invalidate_sensor(&humidity_sensor);
-			if (reading_humidity) {
-				return ess_att_error_from_errno(-ENODATA);
-			}
-		}
-
-		LOG_DBG("Fresh temp/humidity update: T=%.2f°C, H=%.1f%%",
-			(double)fresh_data.temperature, (double)fresh_data.humidity);
+	if (len > sizeof(value.characteristic_user_description.data)) {
+		return -EINVAL;
 	}
 
-	if ((value_ptr == &temperature_sensor.value && !temperature_sensor.value_known) ||
-	    (value_ptr == &humidity_sensor.value && !humidity_sensor.value_known)) {
+	value.characteristic_user_description.size = (uint16_t)len;
+	memcpy(value.characteristic_user_description.data, text, len);
+	err = btsig_encode_characteristic_user_description(&value, sensor->cud_wire,
+							   sizeof(sensor->cud_wire), &written);
+	if (err.status != BTSIG_OK) {
+		return -EINVAL;
+	}
+
+	sensor->cud_len = (uint8_t)written;
+	return 0;
+}
+
+static int encode_es_measurement(struct ess_sensor *sensor)
+{
+	btsig_es_measurement value = {
+		.flags = 0,
+		.sampling_function = BTSIG_SAMPLING_FUNCTION_INSTANTANEOUS,
+		.measurement_period = 0,
+		.update_interval = 0,
+		.application = BTSIG_APPLICATION_INDOOR,
+		.measurement_uncertainty = 0.0,
+	};
+	btsig_error err;
+	size_t written = 0;
+
+	err = btsig_encode_sentinel_es_measurement(BTSIG_NOT_AVAILABLE, &value, sensor->meas_wire,
+						   sizeof(sensor->meas_wire), &written);
+	if (err.status != BTSIG_OK) {
+		return -EINVAL;
+	}
+
+	sensor->meas_len = (uint8_t)written;
+	return 0;
+}
+
+static int encode_valid_range(struct ess_sensor *sensor,
+			      const btsig_characteristic_descriptor *attached, double lower,
+			      double upper)
+{
+	btsig_context context = {
+		.attached = attached,
+	};
+	btsig_valid_range value = {
+		.lower_inclusive_value =
+			{
+				.kind = BTSIG_VALUE_DOUBLE,
+				.as.real = lower,
+			},
+		.upper_inclusive_value =
+			{
+				.kind = BTSIG_VALUE_DOUBLE,
+				.as.real = upper,
+			},
+	};
+	btsig_error err;
+	size_t written = 0;
+
+	err = btsig_encode_valid_range(&value, &context, sensor->range_wire,
+				       sizeof(sensor->range_wire), &written);
+	if (err.status != BTSIG_OK) {
+		return -EINVAL;
+	}
+
+	sensor->range_len = (uint8_t)written;
+	return 0;
+}
+
+static int encode_trigger_setting(struct ess_sensor *sensor,
+				  const btsig_characteristic_descriptor *attached)
+{
+	btsig_context context = {
+		.attached = attached,
+	};
+	btsig_es_trigger_setting value = {
+		.condition = (int32_t)sensor->condition,
+	};
+	btsig_error err;
+	size_t written = 0;
+
+	err = btsig_encode_es_trigger_setting(&value, &context, sensor->trigger_wire,
+					      sizeof(sensor->trigger_wire), &written);
+	if (err.status != BTSIG_OK) {
+		return -EINVAL;
+	}
+
+	sensor->trigger_len = (uint8_t)written;
+	return 0;
+}
+
+static int encode_static_descriptors(void)
+{
+	int ret;
+
+	ret = encode_es_measurement(&temperature_sensor);
+	if (ret != 0) {
+		return ret;
+	}
+	ret = encode_es_measurement(&humidity_sensor);
+	if (ret != 0) {
+		return ret;
+	}
+	ret = encode_es_measurement(&pressure_sensor);
+	if (ret != 0) {
+		return ret;
+	}
+
+	ret = encode_valid_range(&temperature_sensor, btsig_characteristic_descriptor_temperature(),
+				 (double)ESS_TEMP_MIN_C, (double)ESS_TEMP_MAX_C);
+	if (ret != 0) {
+		return ret;
+	}
+	ret = encode_valid_range(&humidity_sensor, btsig_characteristic_descriptor_humidity(),
+				 (double)ESS_HUM_MIN_PCT, (double)ESS_HUM_MAX_PCT);
+	if (ret != 0) {
+		return ret;
+	}
+	ret = encode_valid_range(&pressure_sensor, btsig_characteristic_descriptor_pressure(),
+				 ESS_PRESS_MIN_PA, ESS_PRESS_MAX_PA);
+	if (ret != 0) {
+		return ret;
+	}
+
+	ret = encode_trigger_setting(&temperature_sensor,
+				     btsig_characteristic_descriptor_temperature());
+	if (ret != 0) {
+		return ret;
+	}
+	ret = encode_trigger_setting(&humidity_sensor, btsig_characteristic_descriptor_humidity());
+	if (ret != 0) {
+		return ret;
+	}
+	ret = encode_trigger_setting(&pressure_sensor, btsig_characteristic_descriptor_pressure());
+	if (ret != 0) {
+		return ret;
+	}
+
+	ret = encode_user_description("Temperature", &temperature_sensor);
+	if (ret != 0) {
+		return ret;
+	}
+	ret = encode_user_description("Humidity", &humidity_sensor);
+	if (ret != 0) {
+		return ret;
+	}
+
+	return encode_user_description("Pressure", &pressure_sensor);
+}
+
+static void store_wire(struct ess_sensor *sensor, const uint8_t *wire, size_t written, bool known)
+{
+	memcpy(sensor->wire, wire, written);
+	sensor->wire_len = (uint8_t)written;
+	sensor->value_known = known;
+}
+
+static int cache_temperature(float temp_celsius, bool failed)
+{
+	uint8_t wire[ESS_TEMP_WIRE_LEN];
+	size_t written = 0;
+	int ret;
+
+	if (failed) {
+		ret = ess_encode_temperature_not_known(wire, sizeof(wire), &written);
+	} else {
+		ret = ess_encode_temperature(temp_celsius, wire, sizeof(wire), &written);
+	}
+	if (ret != 0) {
+		return ret;
+	}
+
+	store_wire(&temperature_sensor, wire, written, !failed);
+	return 0;
+}
+
+static int cache_humidity(float humidity_percent, bool failed)
+{
+	uint8_t wire[ESS_HUM_WIRE_LEN];
+	size_t written = 0;
+	int ret;
+
+	if (failed) {
+		ret = ess_encode_humidity_not_known(wire, sizeof(wire), &written);
+	} else {
+		ret = ess_encode_humidity(humidity_percent, wire, sizeof(wire), &written);
+	}
+	if (ret != 0) {
+		return ret;
+	}
+
+	store_wire(&humidity_sensor, wire, written, !failed);
+	return 0;
+}
+
+static int cache_pressure(float pressure_kpa)
+{
+	uint8_t wire[ESS_PRESS_WIRE_LEN];
+	size_t written = 0;
+	int ret = ess_encode_pressure(pressure_kpa, wire, sizeof(wire), &written);
+
+	if (ret != 0) {
+		return ret;
+	}
+
+	store_wire(&pressure_sensor, wire, written, true);
+	return 0;
+}
+
+static int32_t wire_as_i32(const struct ess_sensor *sensor)
+{
+	if (sensor->wire_len == ESS_PRESS_WIRE_LEN) {
+		return (int32_t)sys_get_le32(sensor->wire);
+	}
+	if (sensor == &temperature_sensor) {
+		return (int32_t)(int16_t)sys_get_le16(sensor->wire);
+	}
+
+	return (int32_t)sys_get_le16(sensor->wire);
+}
+
+static bool trigger_matches(const struct ess_sensor *sensor, const uint8_t *old_wire,
+			    uint8_t old_len, bool old_known)
+{
+	int32_t old_val;
+	int32_t new_val;
+
+	if (sensor->wire_len == 0U) {
+		return false;
+	}
+
+	new_val = wire_as_i32(sensor);
+	if (!old_known || old_len == 0U) {
+		return sensor->condition != ESS_TRIGGER_INACTIVE;
+	}
+
+	if (sensor->wire_len == ESS_PRESS_WIRE_LEN) {
+		old_val = (int32_t)sys_get_le32(old_wire);
+		return ess_should_notify_32(sensor->condition, old_val, new_val, sensor->ref_val);
+	}
+
+	old_val = (sensor == &temperature_sensor) ? (int32_t)(int16_t)sys_get_le16(old_wire)
+						  : (int32_t)sys_get_le16(old_wire);
+	return ess_should_notify_16(sensor->condition, (int16_t)old_val, (int16_t)new_val,
+				    (int16_t)sensor->ref_val);
+}
+
+static void notify_latest(struct ess_sensor *sensor, const struct bt_gatt_attr *chrc_attr,
+			  const uint8_t *old_wire, uint8_t old_len, bool old_known)
+{
+	int ret;
+
+	if (!trigger_matches(sensor, old_wire, old_len, old_known) || !sensor->notify_enabled) {
+		return;
+	}
+
+	ret = bt_gatt_notify(NULL, chrc_attr, sensor->wire, sensor->wire_len);
+	if (ret) {
+		LOG_WRN("Failed to send ESS notification: %d", ret);
+	}
+}
+
+static ssize_t read_cached_wire(struct bt_conn *conn, const struct bt_gatt_attr *attr, void *buf,
+				uint16_t len, uint16_t offset, const struct ess_sensor *sensor)
+{
+	if (sensor->wire_len == 0U) {
 		return ess_att_error_from_errno(-ENODATA);
 	}
 
-	/* Ensure value is within int16_t range before conversion */
-	int16_t value = (int16_t)(*value_ptr & ESS_INT16_MASK);
-	uint16_t le_value = sys_cpu_to_le16((uint16_t)value);
-
-	return bt_gatt_attr_read(conn, attr, buf, len, offset, &le_value, sizeof(le_value));
+	return bt_gatt_attr_read(conn, attr, buf, len, offset, sensor->wire, sensor->wire_len);
 }
 
-static ssize_t read_co2(struct bt_conn *conn, const struct bt_gatt_attr *attr, void *buf,
-			uint16_t len, uint16_t offset)
+static int refresh_temperature_humidity(bool reading_temperature)
 {
-	if (!sensor_manager_is_ccs811_ready()) {
-		/* CCS811 still conditioning - report 0xFFFF (value not known) per BT SIG */
-		co2_sensor.value = ESS_UNKNOWN_U16;
-		co2_sensor.value_known = true;
+	struct sensor_data fresh_data;
+	int ret = sensor_manager_update_selective(SENSOR_TEMP_HUMIDITY);
+
+	if (ret != 0) {
+		LOG_WRN("Failed to trigger temp/humidity update: %d", ret);
+		if (reading_temperature) {
+			(void)cache_temperature(0.0f, true);
+		} else {
+			(void)cache_humidity(0.0f, true);
+		}
+		return 0;
+	}
+
+	ret = sensor_manager_get_data(&fresh_data);
+	if (ret != 0) {
+		LOG_WRN("Failed to fetch temp/humidity data: %d", ret);
+		if (reading_temperature) {
+			(void)cache_temperature(0.0f, true);
+		} else {
+			(void)cache_humidity(0.0f, true);
+		}
+		return 0;
+	}
+
+	if (SENSOR_DATA_IS_VALID(&fresh_data, SENSOR_TEMPERATURE) &&
+	    ess_temperature_in_range(fresh_data.temperature)) {
+		ret = cache_temperature(fresh_data.temperature, false);
+		if (ret != 0 && reading_temperature) {
+			return ret;
+		}
+	} else if (SENSOR_DATA_IS_VALID(&fresh_data, SENSOR_TEMPERATURE) &&
+		   isfinite(fresh_data.temperature) && reading_temperature) {
+		LOG_ERR("Temperature %.2f out of range", (double)fresh_data.temperature);
+		return -ERANGE;
 	} else {
-		struct sensor_data fresh_data;
-
-		sensor_manager_update_air_quality_for_ble();
-
-		int ret = sensor_manager_get_data(&fresh_data);
-		if (ret != 0 || !SENSOR_DATA_IS_VALID(&fresh_data, SENSOR_AIR_QUALITY)) {
-			LOG_WRN("Failed to fetch valid CO2 data: %d", ret);
-			invalidate_sensor(&co2_sensor);
-			return ess_att_error_from_errno(ret != 0 ? ret : -ENODATA);
-		}
-
-		if (!ess_co2_in_range(fresh_data.eco2)) {
-			LOG_ERR("CO2 %u out of range", fresh_data.eco2);
-			invalidate_sensor(&co2_sensor);
-			return ess_att_error_from_errno(-ERANGE);
-		}
-
-		uint16_t co2 = fresh_data.eco2;
-		co2_sensor.value = (int32_t)ess_encode_co2(co2);
-		co2_sensor.value_known = true;
-		LOG_DBG("Fresh CO2 update: %d ppm", co2);
+		(void)cache_temperature(fresh_data.temperature, true);
 	}
 
-	/* Use the generic u16 read function for the actual data transfer */
-	return read_u16(conn, attr, buf, len, offset);
-}
-
-static ssize_t read_tvoc(struct bt_conn *conn, const struct bt_gatt_attr *attr, void *buf,
-			 uint16_t len, uint16_t offset)
-{
-	if (!sensor_manager_is_ccs811_ready()) {
-		/* CCS811 still conditioning - report 0xFFFF (value not known) per BT SIG */
-		tvoc_sensor.value = ESS_UNKNOWN_U16;
-		tvoc_sensor.value_known = true;
+	if (SENSOR_DATA_IS_VALID(&fresh_data, SENSOR_HUMIDITY) &&
+	    ess_humidity_in_range(fresh_data.humidity)) {
+		ret = cache_humidity(fresh_data.humidity, false);
+		if (ret != 0 && !reading_temperature) {
+			return ret;
+		}
+	} else if (SENSOR_DATA_IS_VALID(&fresh_data, SENSOR_HUMIDITY) &&
+		   isfinite(fresh_data.humidity) && !reading_temperature) {
+		LOG_ERR("Humidity %.2f out of range", (double)fresh_data.humidity);
+		return -ERANGE;
 	} else {
-		struct sensor_data fresh_data;
-
-		sensor_manager_update_air_quality_for_ble();
-
-		int ret = sensor_manager_get_data(&fresh_data);
-		if (ret != 0 || !SENSOR_DATA_IS_VALID(&fresh_data, SENSOR_AIR_QUALITY)) {
-			LOG_WRN("Failed to fetch valid TVOC data: %d", ret);
-			invalidate_sensor(&tvoc_sensor);
-			return ess_att_error_from_errno(ret != 0 ? ret : -ENODATA);
-		}
-
-		if (!ess_tvoc_in_range(fresh_data.tvoc)) {
-			LOG_ERR("TVOC %u out of range", fresh_data.tvoc);
-			invalidate_sensor(&tvoc_sensor);
-			return ess_att_error_from_errno(-ERANGE);
-		}
-
-		uint16_t tvoc = fresh_data.tvoc;
-		tvoc_sensor.value = (int32_t)ess_encode_tvoc(tvoc);
-		tvoc_sensor.value_known = true;
-		LOG_DBG("Fresh TVOC update: %d ppb", tvoc);
+		(void)cache_humidity(fresh_data.humidity, true);
 	}
 
-	/* Use the generic u16 read function for the actual data transfer */
-	return read_u16(conn, attr, buf, len, offset);
+	LOG_DBG("Fresh temp/humidity update: T=%.2f°C, H=%.1f%%", (double)fresh_data.temperature,
+		(double)fresh_data.humidity);
+	return 0;
 }
 
-static ssize_t read_u32(struct bt_conn *conn, const struct bt_gatt_attr *attr, void *buf,
-			uint16_t len, uint16_t offset)
+static ssize_t read_temperature(struct bt_conn *conn, const struct bt_gatt_attr *attr, void *buf,
+				uint16_t len, uint16_t offset)
 {
-	const int32_t *value_ptr = attr->user_data;
+	int ret = refresh_temperature_humidity(true);
 
-	/* Trigger fresh sensor reading for pressure */
-	if (value_ptr == &pressure_sensor.value) {
-		struct sensor_data fresh_data;
-		int ret = sensor_manager_update_selective(SENSOR_PRESSURE);
-
-		if (ret != 0) {
-			LOG_WRN("Failed to trigger pressure update: %d", ret);
-			invalidate_sensor(&pressure_sensor);
-			return ess_att_error_from_errno(ret);
-		}
-
-		ret = sensor_manager_get_data(&fresh_data);
-		if (ret != 0 || !SENSOR_DATA_IS_VALID(&fresh_data, SENSOR_PRESSURE)) {
-			LOG_WRN("Failed to fetch valid pressure data: %d", ret);
-			invalidate_sensor(&pressure_sensor);
-			return ess_att_error_from_errno(ret != 0 ? ret : -ENODATA);
-		}
-
-		if (!ess_pressure_in_range(fresh_data.pressure)) {
-			LOG_ERR("Pressure %.3f kPa out of range", (double)fresh_data.pressure);
-			invalidate_sensor(&pressure_sensor);
-			return ess_att_error_from_errno(-ERANGE);
-		}
-
-		pressure_sensor.value = (int32_t)ess_encode_pressure(fresh_data.pressure);
-		pressure_sensor.value_known = true;
-		LOG_DBG("Fresh pressure update: P=%.3f kPa", (double)fresh_data.pressure);
+	if (ret != 0) {
+		return ess_att_error_from_errno(ret);
 	}
 
-	if (!pressure_sensor.value_known) {
-		return ess_att_error_from_errno(-ENODATA);
-	}
-
-	/* Pressure is uint32 in Pascals with 0.1 Pa resolution */
-	uint32_t value = (uint32_t)(*value_ptr);
-	uint32_t le_value = sys_cpu_to_le32(value);
-
-	return bt_gatt_attr_read(conn, attr, buf, len, offset, &le_value, sizeof(le_value));
+	return read_cached_wire(conn, attr, buf, len, offset, &temperature_sensor);
 }
 
-/* BLE ES Measurement Descriptor wire format sizes */
-#define ESS_BLE_24BIT_FIELD_LEN 3U /* 24-bit fields use 3 bytes in little-endian BLE format */
+static ssize_t read_humidity(struct bt_conn *conn, const struct bt_gatt_attr *attr, void *buf,
+			     uint16_t len, uint16_t offset)
+{
+	int ret = refresh_temperature_humidity(false);
 
-struct read_es_measurement_rp {
-	uint16_t flags; /* Reserved for Future Use */
-	uint8_t sampling_function;
-	uint8_t measurement_period[ESS_BLE_24BIT_FIELD_LEN];
-	uint8_t update_interval[ESS_BLE_24BIT_FIELD_LEN];
-	uint8_t application;
-	uint8_t measurement_uncertainty;
-} __packed;
+	if (ret != 0) {
+		return ess_att_error_from_errno(ret);
+	}
+
+	return read_cached_wire(conn, attr, buf, len, offset, &humidity_sensor);
+}
+
+static ssize_t read_pressure(struct bt_conn *conn, const struct bt_gatt_attr *attr, void *buf,
+			     uint16_t len, uint16_t offset)
+{
+	struct sensor_data fresh_data;
+	int ret = sensor_manager_update_selective(SENSOR_PRESSURE);
+
+	if (ret != 0) {
+		LOG_WRN("Failed to trigger pressure update: %d", ret);
+		pressure_sensor.value_known = false;
+		pressure_sensor.wire_len = 0;
+		return ess_att_error_from_errno(ret);
+	}
+
+	ret = sensor_manager_get_data(&fresh_data);
+	if (ret != 0 || !SENSOR_DATA_IS_VALID(&fresh_data, SENSOR_PRESSURE)) {
+		LOG_WRN("Failed to fetch valid pressure data: %d", ret);
+		pressure_sensor.value_known = false;
+		pressure_sensor.wire_len = 0;
+		return ess_att_error_from_errno(ret != 0 ? ret : -ENODATA);
+	}
+
+	if (!ess_pressure_in_range(fresh_data.pressure)) {
+		LOG_ERR("Pressure %.3f kPa out of range", (double)fresh_data.pressure);
+		pressure_sensor.value_known = false;
+		pressure_sensor.wire_len = 0;
+		return ess_att_error_from_errno(-ERANGE);
+	}
+
+	ret = cache_pressure(fresh_data.pressure);
+	if (ret != 0) {
+		pressure_sensor.value_known = false;
+		pressure_sensor.wire_len = 0;
+		return ess_att_error_from_errno(ret);
+	}
+
+	LOG_DBG("Fresh pressure update: P=%.3f kPa", (double)fresh_data.pressure);
+	return read_cached_wire(conn, attr, buf, len, offset, &pressure_sensor);
+}
+
+static ssize_t read_descriptor_bytes(struct bt_conn *conn, const struct bt_gatt_attr *attr,
+				     void *buf, uint16_t len, uint16_t offset, const uint8_t *wire,
+				     uint8_t wire_len)
+{
+	return bt_gatt_attr_read(conn, attr, buf, len, offset, wire, wire_len);
+}
 
 static ssize_t read_es_measurement(struct bt_conn *conn, const struct bt_gatt_attr *attr, void *buf,
 				   uint16_t len, uint16_t offset)
 {
-	const struct es_measurement *value = attr->user_data;
-	struct read_es_measurement_rp rsp;
+	const struct ess_sensor *sensor = attr->user_data;
 
-	rsp.flags = sys_cpu_to_le16(value->flags);
-	rsp.sampling_function = (uint8_t)value->sampling_func;
-	sys_put_le24(value->meas_period, rsp.measurement_period);
-	sys_put_le24(value->update_interval, rsp.update_interval);
-	rsp.application = (uint8_t)value->application;
-	rsp.measurement_uncertainty = value->meas_uncertainty;
-
-	return bt_gatt_attr_read(conn, attr, buf, len, offset, &rsp, sizeof(rsp));
+	return read_descriptor_bytes(conn, attr, buf, len, offset, sensor->meas_wire,
+				     sensor->meas_len);
 }
 
 static ssize_t read_valid_range(struct bt_conn *conn, const struct bt_gatt_attr *attr, void *buf,
@@ -525,24 +564,83 @@ static ssize_t read_valid_range(struct bt_conn *conn, const struct bt_gatt_attr 
 {
 	const struct ess_sensor *sensor = attr->user_data;
 
-	/* Check if this is the pressure sensor (which uses uint32 ranges) */
-	if (sensor == &pressure_sensor) {
-		uint32_t tmp[] = {sys_cpu_to_le32((uint32_t)sensor->lower_limit),
-				  sys_cpu_to_le32((uint32_t)sensor->upper_limit)};
-		return bt_gatt_attr_read(conn, attr, buf, len, offset, tmp, sizeof(tmp));
-	} else {
-		/* For other sensors (temperature, humidity, CO2, TVOC) use uint16 */
-		uint16_t tmp[] = {sys_cpu_to_le16((int16_t)sensor->lower_limit),
-				  sys_cpu_to_le16((int16_t)sensor->upper_limit)};
-		return bt_gatt_attr_read(conn, attr, buf, len, offset, tmp, sizeof(tmp));
-	}
+	return read_descriptor_bytes(conn, attr, buf, len, offset, sensor->range_wire,
+				     sensor->range_len);
 }
 
-/* CCC change handlers */
+static ssize_t read_trigger_setting(struct bt_conn *conn, const struct bt_gatt_attr *attr,
+				    void *buf, uint16_t len, uint16_t offset)
+{
+	const struct ess_sensor *sensor = attr->user_data;
+	btsig_es_trigger_setting decoded = {0};
+	btsig_context context;
+	btsig_bytes input = {
+		.data = sensor->trigger_wire,
+		.size = sensor->trigger_len,
+	};
+	btsig_error err;
+
+	if (sensor == &temperature_sensor) {
+		context.attached = btsig_characteristic_descriptor_temperature();
+	} else if (sensor == &humidity_sensor) {
+		context.attached = btsig_characteristic_descriptor_humidity();
+	} else {
+		context.attached = btsig_characteristic_descriptor_pressure();
+	}
+
+	err = btsig_decode_es_trigger_setting(input, &context, &decoded);
+	if (err.status != BTSIG_OK) {
+		return ess_att_error_from_errno(-EINVAL);
+	}
+
+	return read_descriptor_bytes(conn, attr, buf, len, offset, sensor->trigger_wire,
+				     sensor->trigger_len);
+}
+
+static ssize_t read_user_description(struct bt_conn *conn, const struct bt_gatt_attr *attr,
+				     void *buf, uint16_t len, uint16_t offset)
+{
+	const struct ess_sensor *sensor = attr->user_data;
+
+	return read_descriptor_bytes(conn, attr, buf, len, offset, sensor->cud_wire,
+				     sensor->cud_len);
+}
+
+static bool ccc_notify_enabled(uint16_t zephyr_ccc_value)
+{
+	btsig_client_characteristic_configuration encoded = {0};
+	btsig_client_characteristic_configuration decoded = {0};
+	uint8_t wire[ESS_CCC_WIRE_LEN];
+	size_t written = 0;
+	btsig_bytes input;
+	btsig_error err;
+
+	if (zephyr_ccc_value == BT_GATT_CCC_NOTIFY) {
+		encoded.characteristic_configuration_bits =
+			BTSIG_CHARACTERISTIC_CONFIGURATION_BITS_NOTIFICATION;
+	}
+
+	err = btsig_encode_client_characteristic_configuration(&encoded, wire, sizeof(wire),
+							       &written);
+	if (err.status != BTSIG_OK || written != ESS_CCC_WIRE_LEN) {
+		return false;
+	}
+
+	input.data = wire;
+	input.size = written;
+	err = btsig_decode_client_characteristic_configuration(input, NULL, &decoded);
+	if (err.status != BTSIG_OK) {
+		return false;
+	}
+
+	return (decoded.characteristic_configuration_bits &
+		BTSIG_CHARACTERISTIC_CONFIGURATION_BITS_NOTIFICATION) != 0U;
+}
+
 static void temp_ccc_cfg_changed(const struct bt_gatt_attr *attr, uint16_t value)
 {
 	(void)attr;
-	temperature_sensor.notify_enabled = (value == BT_GATT_CCC_NOTIFY);
+	temperature_sensor.notify_enabled = ccc_notify_enabled(value);
 	LOG_INF("Temperature notifications %s",
 		temperature_sensor.notify_enabled ? "enabled" : "disabled");
 }
@@ -550,7 +648,7 @@ static void temp_ccc_cfg_changed(const struct bt_gatt_attr *attr, uint16_t value
 static void humidity_ccc_cfg_changed(const struct bt_gatt_attr *attr, uint16_t value)
 {
 	(void)attr;
-	humidity_sensor.notify_enabled = (value == BT_GATT_CCC_NOTIFY);
+	humidity_sensor.notify_enabled = ccc_notify_enabled(value);
 	LOG_INF("Humidity notifications %s",
 		humidity_sensor.notify_enabled ? "enabled" : "disabled");
 }
@@ -558,141 +656,50 @@ static void humidity_ccc_cfg_changed(const struct bt_gatt_attr *attr, uint16_t v
 static void pressure_ccc_cfg_changed(const struct bt_gatt_attr *attr, uint16_t value)
 {
 	(void)attr;
-	pressure_sensor.notify_enabled = (value == BT_GATT_CCC_NOTIFY);
+	pressure_sensor.notify_enabled = ccc_notify_enabled(value);
 	LOG_INF("Pressure notifications %s",
 		pressure_sensor.notify_enabled ? "enabled" : "disabled");
 }
 
-static void co2_ccc_cfg_changed(const struct bt_gatt_attr *attr, uint16_t value)
-{
-	(void)attr;
-	co2_sensor.notify_enabled = (value == BT_GATT_CCC_NOTIFY);
-	LOG_INF("CO2 notifications %s", co2_sensor.notify_enabled ? "enabled" : "disabled");
-}
-
-static void tvoc_ccc_cfg_changed(const struct bt_gatt_attr *attr, uint16_t value)
-{
-	(void)attr;
-	tvoc_sensor.notify_enabled = (value == BT_GATT_CCC_NOTIFY);
-	LOG_INF("TVOC notifications %s", tvoc_sensor.notify_enabled ? "enabled" : "disabled");
-}
-
-/* ESS GATT Service Definition */
 BT_GATT_SERVICE_DEFINE(
 	ess_svc, BT_GATT_PRIMARY_SERVICE(BT_UUID_ESS),
 
-	/* Temperature Characteristic */
 	BT_GATT_CHARACTERISTIC(BT_UUID_TEMPERATURE, BT_GATT_CHRC_READ | BT_GATT_CHRC_NOTIFY,
-			       BT_GATT_PERM_READ, read_u16, NULL, &temperature_sensor.value),
+			       BT_GATT_PERM_READ, read_temperature, NULL, NULL),
 	BT_GATT_DESCRIPTOR(BT_UUID_ES_MEASUREMENT, BT_GATT_PERM_READ, read_es_measurement, NULL,
-			   &temperature_sensor.meas),
-	BT_GATT_CUD("Temperature", BT_GATT_PERM_READ),
+			   &temperature_sensor),
+	BT_GATT_DESCRIPTOR(BT_UUID_GATT_CUD, BT_GATT_PERM_READ, read_user_description, NULL,
+			   &temperature_sensor),
 	BT_GATT_DESCRIPTOR(BT_UUID_VALID_RANGE, BT_GATT_PERM_READ, read_valid_range, NULL,
 			   &temperature_sensor),
+	BT_GATT_DESCRIPTOR(BT_UUID_ES_TRIGGER_SETTING, BT_GATT_PERM_READ, read_trigger_setting,
+			   NULL, &temperature_sensor),
 	BT_GATT_CCC(temp_ccc_cfg_changed, BT_GATT_PERM_READ | BT_GATT_PERM_WRITE),
 
-	/* Humidity Characteristic */
 	BT_GATT_CHARACTERISTIC(BT_UUID_HUMIDITY, BT_GATT_CHRC_READ | BT_GATT_CHRC_NOTIFY,
-			       BT_GATT_PERM_READ, read_u16, NULL, &humidity_sensor.value),
+			       BT_GATT_PERM_READ, read_humidity, NULL, NULL),
 	BT_GATT_DESCRIPTOR(BT_UUID_ES_MEASUREMENT, BT_GATT_PERM_READ, read_es_measurement, NULL,
-			   &humidity_sensor.meas),
-	BT_GATT_CUD("Humidity", BT_GATT_PERM_READ),
+			   &humidity_sensor),
+	BT_GATT_DESCRIPTOR(BT_UUID_GATT_CUD, BT_GATT_PERM_READ, read_user_description, NULL,
+			   &humidity_sensor),
 	BT_GATT_DESCRIPTOR(BT_UUID_VALID_RANGE, BT_GATT_PERM_READ, read_valid_range, NULL,
 			   &humidity_sensor),
+	BT_GATT_DESCRIPTOR(BT_UUID_ES_TRIGGER_SETTING, BT_GATT_PERM_READ, read_trigger_setting,
+			   NULL, &humidity_sensor),
 	BT_GATT_CCC(humidity_ccc_cfg_changed, BT_GATT_PERM_READ | BT_GATT_PERM_WRITE),
 
-	/* Pressure Characteristic */
 	BT_GATT_CHARACTERISTIC(BT_UUID_PRESSURE, BT_GATT_CHRC_READ | BT_GATT_CHRC_NOTIFY,
-			       BT_GATT_PERM_READ, read_u32, NULL, &pressure_sensor.value),
+			       BT_GATT_PERM_READ, read_pressure, NULL, NULL),
 	BT_GATT_DESCRIPTOR(BT_UUID_ES_MEASUREMENT, BT_GATT_PERM_READ, read_es_measurement, NULL,
-			   &pressure_sensor.meas),
-	BT_GATT_CUD("Pressure", BT_GATT_PERM_READ),
+			   &pressure_sensor),
+	BT_GATT_DESCRIPTOR(BT_UUID_GATT_CUD, BT_GATT_PERM_READ, read_user_description, NULL,
+			   &pressure_sensor),
 	BT_GATT_DESCRIPTOR(BT_UUID_VALID_RANGE, BT_GATT_PERM_READ, read_valid_range, NULL,
 			   &pressure_sensor),
-	BT_GATT_CCC(pressure_ccc_cfg_changed, BT_GATT_PERM_READ | BT_GATT_PERM_WRITE),
+	BT_GATT_DESCRIPTOR(BT_UUID_ES_TRIGGER_SETTING, BT_GATT_PERM_READ, read_trigger_setting,
+			   NULL, &pressure_sensor),
+	BT_GATT_CCC(pressure_ccc_cfg_changed, BT_GATT_PERM_READ | BT_GATT_PERM_WRITE), );
 
-	/* CO2 Concentration Characteristic */
-	BT_GATT_CHARACTERISTIC(BT_UUID_GATT_CO2CONC, BT_GATT_CHRC_READ | BT_GATT_CHRC_NOTIFY,
-			       BT_GATT_PERM_READ, read_co2, NULL, &co2_sensor.value),
-	BT_GATT_DESCRIPTOR(BT_UUID_ES_MEASUREMENT, BT_GATT_PERM_READ, read_es_measurement, NULL,
-			   &co2_sensor.meas),
-	BT_GATT_CUD("CO2 Concentration", BT_GATT_PERM_READ),
-	BT_GATT_DESCRIPTOR(BT_UUID_VALID_RANGE, BT_GATT_PERM_READ, read_valid_range, NULL,
-			   &co2_sensor),
-	BT_GATT_CCC(co2_ccc_cfg_changed, BT_GATT_PERM_READ | BT_GATT_PERM_WRITE),
-
-	/* TVOC Concentration Characteristic */
-	BT_GATT_CHARACTERISTIC(BT_UUID_GATT_VOCCONC, BT_GATT_CHRC_READ | BT_GATT_CHRC_NOTIFY,
-			       BT_GATT_PERM_READ, read_tvoc, NULL, &tvoc_sensor.value),
-	BT_GATT_DESCRIPTOR(BT_UUID_ES_MEASUREMENT, BT_GATT_PERM_READ, read_es_measurement, NULL,
-			   &tvoc_sensor.meas),
-	BT_GATT_CUD("TVOC Concentration", BT_GATT_PERM_READ),
-	BT_GATT_DESCRIPTOR(BT_UUID_VALID_RANGE, BT_GATT_PERM_READ, read_valid_range, NULL,
-			   &tvoc_sensor),
-	BT_GATT_CCC(tvoc_ccc_cfg_changed, BT_GATT_PERM_READ | BT_GATT_PERM_WRITE), );
-
-/* Type-safe update functions for each sensor type */
-static void update_sensor_u16(struct ess_sensor *sensor, uint16_t new_value,
-			      const struct bt_gatt_attr *chrc_attr)
-{
-	bool notify = ess_should_notify_16(sensor->condition, (int16_t)sensor->value,
-					   (int16_t)new_value, (int16_t)sensor->ref_val);
-
-	sensor->value = (int32_t)new_value;
-	sensor->value_known = true;
-
-	if (notify && sensor->notify_enabled) {
-		uint16_t value = sys_cpu_to_le16(new_value);
-		int ret = bt_gatt_notify(NULL, chrc_attr, &value, sizeof(value));
-		if (ret) {
-			LOG_WRN("Failed to send u16 notification: %d", ret);
-		} else {
-			LOG_DBG("u16 notification sent: %u", new_value);
-		}
-	}
-}
-
-static void update_sensor_i16(struct ess_sensor *sensor, int16_t new_value,
-			      const struct bt_gatt_attr *chrc_attr)
-{
-	bool notify = ess_should_notify_16(sensor->condition, (int16_t)sensor->value, new_value,
-					   (int16_t)sensor->ref_val);
-
-	sensor->value = (int32_t)new_value;
-	sensor->value_known = true;
-
-	if (notify && sensor->notify_enabled) {
-		uint16_t value = sys_cpu_to_le16((uint16_t)new_value);
-		int ret = bt_gatt_notify(NULL, chrc_attr, &value, sizeof(value));
-		if (ret) {
-			LOG_WRN("Failed to send i16 notification: %d", ret);
-		} else {
-			LOG_DBG("i16 notification sent: %d", new_value);
-		}
-	}
-}
-
-static void update_sensor_u32(struct ess_sensor *sensor, uint32_t new_value,
-			      const struct bt_gatt_attr *chrc_attr)
-{
-	bool notify = ess_should_notify_32(sensor->condition, sensor->value, (int32_t)new_value,
-					   sensor->ref_val);
-
-	sensor->value = (int32_t)new_value;
-	sensor->value_known = true;
-
-	if (notify && sensor->notify_enabled) {
-		uint32_t value = sys_cpu_to_le32(new_value);
-		int ret = bt_gatt_notify(NULL, chrc_attr, &value, sizeof(value));
-		if (ret) {
-			LOG_WRN("Failed to send u32 notification: %d", ret);
-		} else {
-			LOG_DBG("u32 notification sent: %u", new_value);
-		}
-	}
-}
-
-/* Sensor data callback to automatically update ESS */
 static void sensor_data_callback(const struct sensor_data *data)
 {
 	if (ess_initialized && data) {
@@ -702,26 +709,49 @@ static void sensor_data_callback(const struct sensor_data *data)
 
 int ess_service_init(void)
 {
+	int ret;
+
 	LOG_INF("Initializing Environmental Sensing Service");
 
-	/* Service is automatically registered via BT_GATT_SERVICE_DEFINE */
+	if (!ess_membership_permits(BT_UUID_TEMPERATURE_VAL) ||
+	    !ess_membership_permits(BT_UUID_HUMIDITY_VAL) ||
+	    !ess_membership_permits(BT_UUID_PRESSURE_VAL)) {
+		LOG_ERR("ESS membership helper rejected Temperature, Humidity, or Pressure");
+		return -ENOTSUP;
+	}
+
+	if (ess_membership_permits(BT_UUID_GATT_CO2CONC_VAL) ||
+	    ess_membership_permits(BT_UUID_GATT_VOCCONC_VAL)) {
+		LOG_ERR("CO2 or VOC membership on ESS is unexpected for this port");
+		return -ENOTSUP;
+	}
+
+	ret = encode_static_descriptors();
+	if (ret != 0) {
+		LOG_ERR("Failed to encode ESS descriptors: %d", ret);
+		return ret;
+	}
+
 	ess_initialized = true;
 
-	/* Register callback to automatically update ESS when sensor data changes */
-	int ret = sensor_manager_register_callback(sensor_data_callback);
+	ret = sensor_manager_register_callback(sensor_data_callback);
 	if (ret) {
 		LOG_WRN("Failed to register sensor callback: %d", ret);
 	} else {
 		LOG_DBG("ESS registered for automatic sensor data updates");
 	}
 
-	LOG_INF("ESS initialized with 5 characteristics: Temperature, Humidity, "
-		"Pressure, CO2, TVOC");
+	LOG_INF("ESS initialized with 3 characteristics: Temperature, Humidity, Pressure");
 	return 0;
 }
 
 int ess_service_update(const struct sensor_data *data)
 {
+	uint8_t old_wire[ESS_CHAR_WIRE_MAX];
+	uint8_t old_len;
+	bool old_known;
+	int ret;
+
 	if (!ess_initialized) {
 		LOG_ERR("ESS service not initialized");
 		return -ENODEV;
@@ -734,146 +764,93 @@ int ess_service_update(const struct sensor_data *data)
 
 	LOG_DBG("Updating ESS with sensor data");
 
-	/* Update temperature (convert from °C to 0.01°C as per Bluetooth SIG spec) */
-	if ((data->valid_mask & SENSOR_TEMPERATURE) != 0) {
-		if (!ess_temperature_in_range(data->temperature)) {
-			invalidate_sensor(&temperature_sensor);
-			LOG_ERR("Temperature %.2f out of range", (double)data->temperature);
-			return -ERANGE;
+	old_len = temperature_sensor.wire_len;
+	old_known = temperature_sensor.value_known;
+	memcpy(old_wire, temperature_sensor.wire, old_len);
+	if ((data->valid_mask & SENSOR_TEMPERATURE) != 0 &&
+	    ess_temperature_in_range(data->temperature)) {
+		ret = cache_temperature(data->temperature, false);
+		if (ret != 0) {
+			return ret;
 		}
-		int16_t temp_value = ess_encode_temperature(data->temperature);
-		update_sensor_i16(&temperature_sensor, temp_value,
-				  &ess_svc.attrs[ESS_ATTR_IDX_TEMPERATURE]);
+	} else if ((data->valid_mask & SENSOR_TEMPERATURE) != 0 && isfinite(data->temperature) &&
+		   !ess_temperature_in_range(data->temperature)) {
+		LOG_ERR("Temperature %.2f out of range", (double)data->temperature);
+		return -ERANGE;
 	} else {
-		invalidate_sensor(&temperature_sensor);
-	}
-
-	/* Update humidity using centralized conversion */
-	if ((data->valid_mask & SENSOR_HUMIDITY) != 0) {
-		if (!ess_humidity_in_range(data->humidity)) {
-			invalidate_sensor(&humidity_sensor);
-			LOG_ERR("Humidity %.2f out of range", (double)data->humidity);
-			return -ERANGE;
+		ret = cache_temperature(data->temperature, true);
+		if (ret != 0) {
+			return ret;
 		}
-		uint16_t humid_value = ess_encode_humidity(data->humidity);
-		update_sensor_u16(&humidity_sensor, humid_value,
-				  &ess_svc.attrs[ESS_ATTR_IDX_HUMIDITY]);
-	} else {
-		invalidate_sensor(&humidity_sensor);
 	}
+	notify_latest(&temperature_sensor, &ess_svc.attrs[ESS_ATTR_IDX_TEMPERATURE + 1], old_wire,
+		      old_len, old_known);
 
-	/* Update pressure using centralized conversion */
+	old_len = humidity_sensor.wire_len;
+	old_known = humidity_sensor.value_known;
+	memcpy(old_wire, humidity_sensor.wire, old_len);
+	if ((data->valid_mask & SENSOR_HUMIDITY) != 0 && ess_humidity_in_range(data->humidity)) {
+		ret = cache_humidity(data->humidity, false);
+		if (ret != 0) {
+			return ret;
+		}
+	} else if ((data->valid_mask & SENSOR_HUMIDITY) != 0 && isfinite(data->humidity) &&
+		   !ess_humidity_in_range(data->humidity)) {
+		LOG_ERR("Humidity %.2f out of range", (double)data->humidity);
+		return -ERANGE;
+	} else {
+		ret = cache_humidity(data->humidity, true);
+		if (ret != 0) {
+			return ret;
+		}
+	}
+	notify_latest(&humidity_sensor, &ess_svc.attrs[ESS_ATTR_IDX_HUMIDITY + 1], old_wire,
+		      old_len, old_known);
+
+	old_len = pressure_sensor.wire_len;
+	old_known = pressure_sensor.value_known;
+	memcpy(old_wire, pressure_sensor.wire, old_len);
 	if ((data->valid_mask & SENSOR_PRESSURE) != 0) {
 		if (!ess_pressure_in_range(data->pressure)) {
-			invalidate_sensor(&pressure_sensor);
+			pressure_sensor.value_known = false;
 			LOG_ERR("Pressure %.3f kPa out of range", (double)data->pressure);
 			return -ERANGE;
 		}
-		uint32_t pressure_pa = ess_encode_pressure(data->pressure);
-		update_sensor_u32(&pressure_sensor, pressure_pa,
-				  &ess_svc.attrs[ESS_ATTR_IDX_PRESSURE]);
-	} else {
-		invalidate_sensor(&pressure_sensor);
-	}
-
-	/* Update CO2 concentration using centralized conversion */
-	if ((data->valid_mask & SENSOR_AIR_QUALITY) != 0 && sensor_manager_is_ccs811_ready()) {
-		if (!ess_co2_in_range(data->eco2) || !ess_tvoc_in_range(data->tvoc)) {
-			invalidate_sensor(&co2_sensor);
-			invalidate_sensor(&tvoc_sensor);
-			LOG_ERR("Air quality out of range: CO2=%u TVOC=%u", data->eco2, data->tvoc);
-			return -ERANGE;
+		ret = cache_pressure(data->pressure);
+		if (ret != 0) {
+			return ret;
 		}
-		/* CCS811 is ready and data is valid - use real reading */
-		uint16_t co2_value = ess_encode_co2(data->eco2);
-		update_sensor_u16(&co2_sensor, co2_value, &ess_svc.attrs[ESS_ATTR_IDX_CO2]);
-	} else if (!sensor_manager_is_ccs811_ready()) {
-		/* CCS811 still conditioning - report 0xFFFF (value not known) per BT SIG */
-		update_sensor_u16(&co2_sensor, ESS_UNKNOWN_U16, &ess_svc.attrs[ESS_ATTR_IDX_CO2]);
+		notify_latest(&pressure_sensor, &ess_svc.attrs[ESS_ATTR_IDX_PRESSURE + 1], old_wire,
+			      old_len, old_known);
 	} else {
-		invalidate_sensor(&co2_sensor);
-	}
-	/* If sensor is ready but data invalid, keep last valid reading */
-
-	/* Update TVOC concentration using centralized conversion */
-	if ((data->valid_mask & SENSOR_AIR_QUALITY) != 0 && sensor_manager_is_ccs811_ready()) {
-		/* CCS811 is ready and data is valid - use real reading */
-		uint16_t tvoc_value = ess_encode_tvoc(data->tvoc);
-		update_sensor_u16(&tvoc_sensor, tvoc_value, &ess_svc.attrs[ESS_ATTR_IDX_TVOC]);
-	} else if (!sensor_manager_is_ccs811_ready()) {
-		/* CCS811 still conditioning - report 0xFFFF (value not known) per BT SIG */
-		update_sensor_u16(&tvoc_sensor, ESS_UNKNOWN_U16, &ess_svc.attrs[ESS_ATTR_IDX_TVOC]);
-	} else {
-		invalidate_sensor(&tvoc_sensor);
-	}
-	/* If sensor is ready but data invalid, keep last valid reading */
-
-	/* Log current values - show conditioning status for gas sensors */
-	if ((data->valid_mask & SENSOR_AIR_QUALITY) != 0) {
-		LOG_INF("ESS updated: T=%.2f°C, H=%.1f%%, P=%.3fkPa(%.2fhPa), CO2=%dppm, "
-			"TVOC=%dppb",
-			(double)data->temperature, (double)data->humidity, (double)data->pressure,
-			(double)(data->pressure * ess_log_press_kpa_to_hpa), data->eco2,
-			data->tvoc);
-	} else if (sensor_manager_is_ccs811_ready()) {
-		LOG_INF("ESS updated: T=%.2f°C, H=%.1f%%, P=%.3fkPa(%.2fhPa), "
-			"CO2/TVOC=sensor_error",
-			(double)data->temperature, (double)data->humidity, (double)data->pressure,
-			(double)(data->pressure * ess_log_press_kpa_to_hpa));
-	} else {
-		int64_t elapsed = k_uptime_get();
-		int64_t remaining_sec = (CCS811_CONDITIONING_MS - elapsed) / ESS_MS_PER_SEC;
-		if (remaining_sec > 0) {
-			LOG_INF("ESS updated: T=%.2f°C, H=%.1f%%, P=%.3fkPa(%.2fhPa), "
-				"CO2/TVOC=conditioning(%ds)",
-				(double)data->temperature, (double)data->humidity,
-				(double)data->pressure,
-				(double)(data->pressure * ess_log_press_kpa_to_hpa),
-				(int)remaining_sec);
-		} else {
-			LOG_INF("ESS updated: T=%.2f°C, H=%.1f%%, P=%.3fkPa(%.2fhPa), "
-				"CO2/TVOC=conditioning(finishing)",
-				(double)data->temperature, (double)data->humidity,
-				(double)data->pressure,
-				(double)(data->pressure * ess_log_press_kpa_to_hpa));
-		}
+		pressure_sensor.value_known = false;
 	}
 
+	LOG_INF("ESS updated: T=%.2f°C, H=%.1f%%, P=%.3fkPa(%.2fhPa)", (double)data->temperature,
+		(double)data->humidity, (double)data->pressure,
+		(double)(data->pressure * ess_log_press_kpa_to_hpa));
 	return 0;
 }
 
 int ess_service_get_temperature(void)
 {
-	return temperature_sensor.value_known ? temperature_sensor.value : -ENODATA;
+	return temperature_sensor.value_known ? wire_as_i32(&temperature_sensor) : -ENODATA;
 }
 
 int ess_service_get_humidity(void)
 {
-	return humidity_sensor.value_known ? humidity_sensor.value : -ENODATA;
+	return humidity_sensor.value_known ? wire_as_i32(&humidity_sensor) : -ENODATA;
 }
 
 int ess_service_get_pressure(void)
 {
-	return pressure_sensor.value_known ? pressure_sensor.value : -ENODATA;
+	return pressure_sensor.value_known ? wire_as_i32(&pressure_sensor) : -ENODATA;
 }
 
-int ess_service_get_co2(void)
-{
-	return co2_sensor.value_known ? co2_sensor.value : -ENODATA;
-}
-
-int ess_service_get_tvoc(void)
-{
-	return tvoc_sensor.value_known ? tvoc_sensor.value : -ENODATA;
-}
-
-/* Characteristic VALUE attr is the CHRC declaration index plus one. */
 static const uint8_t ess_value_attr_idx[ESS_CHAR_COUNT] = {
 	[ESS_CHAR_TEMPERATURE] = ESS_ATTR_IDX_TEMPERATURE + 1,
 	[ESS_CHAR_HUMIDITY] = ESS_ATTR_IDX_HUMIDITY + 1,
 	[ESS_CHAR_PRESSURE] = ESS_ATTR_IDX_PRESSURE + 1,
-	[ESS_CHAR_CO2] = ESS_ATTR_IDX_CO2 + 1,
-	[ESS_CHAR_TVOC] = ESS_ATTR_IDX_TVOC + 1,
 };
 
 static struct ess_sensor *ess_sensor_from_id(enum ess_char_id id)
@@ -885,10 +862,6 @@ static struct ess_sensor *ess_sensor_from_id(enum ess_char_id id)
 		return &humidity_sensor;
 	case ESS_CHAR_PRESSURE:
 		return &pressure_sensor;
-	case ESS_CHAR_CO2:
-		return &co2_sensor;
-	case ESS_CHAR_TVOC:
-		return &tvoc_sensor;
 	default:
 		return NULL;
 	}
@@ -924,12 +897,6 @@ int ess_service_local_ccc(enum ess_char_id id, bool notify)
 	case ESS_CHAR_PRESSURE:
 		pressure_ccc_cfg_changed(NULL, value);
 		return 0;
-	case ESS_CHAR_CO2:
-		co2_ccc_cfg_changed(NULL, value);
-		return 0;
-	case ESS_CHAR_TVOC:
-		tvoc_ccc_cfg_changed(NULL, value);
-		return 0;
 	default:
 		return -EINVAL;
 	}
@@ -948,7 +915,7 @@ int ess_service_get_char_status(enum ess_char_id id, struct ess_char_status *out
 		return -EINVAL;
 	}
 
-	out->value = sensor->value;
+	out->value = (sensor->wire_len > 0U) ? wire_as_i32(sensor) : 0;
 	out->notify_enabled = sensor->notify_enabled;
 	out->value_known = sensor->value_known;
 	return 0;

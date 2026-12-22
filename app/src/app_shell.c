@@ -15,7 +15,9 @@
 
 #include "ble_battery_service.h"
 #include "board.h"
-#include "ess_encode.h"
+#include "btsig/humidity.h"
+#include "btsig/pressure.h"
+#include "btsig/temperature.h"
 #include "ess_service.h"
 #include "sensor_ccs811_driver.h"
 #include "sensor_manager.h"
@@ -27,9 +29,9 @@ struct ess_char_name {
 };
 
 static const struct ess_char_name ess_char_names[] = {
-	{"temp", ESS_CHAR_TEMPERATURE},  {"humidity", ESS_CHAR_HUMIDITY},
-	{"pressure", ESS_CHAR_PRESSURE}, {"co2", ESS_CHAR_CO2},
-	{"tvoc", ESS_CHAR_TVOC},
+	{"temp", ESS_CHAR_TEMPERATURE},
+	{"humidity", ESS_CHAR_HUMIDITY},
+	{"pressure", ESS_CHAR_PRESSURE},
 };
 
 static int parse_ess_char(const char *name, enum ess_char_id *id)
@@ -75,50 +77,50 @@ static void print_hex(const struct shell *sh, const uint8_t *buf, size_t len)
 static void print_ess_decoded(const struct shell *sh, enum ess_char_id id, const uint8_t *buf,
 			      size_t len)
 {
+	btsig_bytes input = {
+		.data = buf,
+		.size = len,
+	};
+
 	switch (id) {
-	case ESS_CHAR_TEMPERATURE:
-		if (len >= sizeof(uint16_t)) {
-			int16_t raw = (int16_t)sys_get_le16(buf);
+	case ESS_CHAR_TEMPERATURE: {
+		btsig_temperature value = {0};
+		btsig_error err = btsig_decode_temperature(input, NULL, &value);
 
-			shell_print(sh, "  decoded: %d (%.2f C)", raw, (double)raw / 100.0);
+		if (err.status == BTSIG_NOT_KNOWN) {
+			shell_print(sh, "  decoded: not known");
+		} else if (err.status == BTSIG_OK) {
+			shell_print(sh, "  decoded: %.2f C", value.temperature);
+		} else {
+			shell_error(sh, "  temperature decode failed: %d", (int)err.status);
 		}
 		break;
-	case ESS_CHAR_HUMIDITY:
-		if (len >= sizeof(uint16_t)) {
-			uint16_t raw = sys_get_le16(buf);
+	}
+	case ESS_CHAR_HUMIDITY: {
+		btsig_humidity value = {0};
+		btsig_error err = btsig_decode_humidity(input, NULL, &value);
 
-			shell_print(sh, "  decoded: %u (%.2f %%)", raw, (double)raw / 100.0);
+		if (err.status == BTSIG_NOT_KNOWN) {
+			shell_print(sh, "  decoded: not known");
+		} else if (err.status == BTSIG_OK) {
+			shell_print(sh, "  decoded: %.2f %%", value.humidity);
+		} else {
+			shell_error(sh, "  humidity decode failed: %d", (int)err.status);
 		}
 		break;
-	case ESS_CHAR_PRESSURE:
-		if (len >= sizeof(uint32_t)) {
-			uint32_t raw = sys_get_le32(buf);
+	}
+	case ESS_CHAR_PRESSURE: {
+		btsig_pressure value = {0};
+		btsig_error err = btsig_decode_pressure(input, NULL, &value);
 
-			shell_print(sh, "  decoded: %u (%.2f hPa)", raw, (double)raw / 1000.0);
+		if (err.status == BTSIG_OK) {
+			shell_print(sh, "  decoded: %.1f Pa (%.2f hPa)", value.pressure,
+				    value.pressure / 100.0);
+		} else {
+			shell_error(sh, "  pressure decode failed: %d", (int)err.status);
 		}
 		break;
-	case ESS_CHAR_CO2:
-		if (len >= sizeof(uint16_t)) {
-			uint16_t raw = sys_get_le16(buf);
-
-			if (raw == ESS_UNKNOWN_U16) {
-				shell_print(sh, "  decoded: 0xFFFF (unknown)");
-			} else {
-				shell_print(sh, "  decoded: %u ppm", raw);
-			}
-		}
-		break;
-	case ESS_CHAR_TVOC:
-		if (len >= sizeof(uint16_t)) {
-			uint16_t raw = sys_get_le16(buf);
-
-			if (raw == ESS_UNKNOWN_U16) {
-				shell_print(sh, "  decoded: 0xFFFF (unknown)");
-			} else {
-				shell_print(sh, "  decoded: %u ppb", raw);
-			}
-		}
-		break;
+	}
 	default:
 		break;
 	}
@@ -212,9 +214,7 @@ static int cmd_gatt_read(const struct shell *sh, size_t argc, char **argv)
 	int ret;
 
 	if (argc < 2) {
-		shell_error(
-			sh,
-			"usage: app gatt read <temp|humidity|pressure|co2|tvoc|uptime|battery>");
+		shell_error(sh, "usage: app gatt read <temp|humidity|pressure|uptime|battery>");
 		return -EINVAL;
 	}
 
@@ -242,7 +242,7 @@ static int cmd_gatt_ccc(const struct shell *sh, size_t argc, char **argv)
 	int ret;
 
 	if (argc < 3) {
-		shell_error(sh, "usage: app gatt ccc <temp|humidity|pressure|co2|tvoc> <on|off>");
+		shell_error(sh, "usage: app gatt ccc <temp|humidity|pressure> <on|off>");
 		return -EINVAL;
 	}
 
@@ -289,17 +289,7 @@ static int poll_once(const struct shell *sh)
 		}
 	}
 
-	ret = read_battery(sh);
-	if (ret != 0) {
-		return ret;
-	}
-
-	ret = read_ess_char(sh, ESS_CHAR_CO2);
-	if (ret != 0) {
-		return ret;
-	}
-
-	return read_ess_char(sh, ESS_CHAR_TVOC);
+	return read_battery(sh);
 }
 
 static int cmd_gatt_poll(const struct shell *sh, size_t argc, char **argv)
@@ -425,11 +415,9 @@ SHELL_STATIC_SUBCMD_SET_CREATE(
 	SHELL_CMD_ARG(connect, NULL, "Simulate GATT connect (same app path as BLE)",
 		      cmd_gatt_connect, 1, 0),
 	SHELL_CMD_ARG(disconnect, NULL, "Simulate GATT disconnect", cmd_gatt_disconnect, 1, 0),
-	SHELL_CMD_ARG(read, NULL, "<temp|humidity|pressure|co2|tvoc|uptime|battery>", cmd_gatt_read,
-		      2, 0),
-	SHELL_CMD_ARG(ccc, NULL, "<temp|humidity|pressure|co2|tvoc> <on|off>", cmd_gatt_ccc, 3, 0),
-	SHELL_CMD_ARG(poll, NULL,
-		      "[count] [interval_ms]  temp, humidity, pressure, battery, co2, tvoc",
+	SHELL_CMD_ARG(read, NULL, "<temp|humidity|pressure|uptime|battery>", cmd_gatt_read, 2, 0),
+	SHELL_CMD_ARG(ccc, NULL, "<temp|humidity|pressure> <on|off>", cmd_gatt_ccc, 3, 0),
+	SHELL_CMD_ARG(poll, NULL, "[count] [interval_ms]  temp, humidity, pressure, battery",
 		      cmd_gatt_poll, 1, 2),
 	SHELL_SUBCMD_SET_END);
 

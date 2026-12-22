@@ -452,9 +452,9 @@ picocom -b 115200 "$SERIAL_PORT"
 |---------|-------------------|
 | `app gatt connect` | `sensor_manager_on_connected()` + `ble_battery_service_on_connected()` |
 | `app gatt disconnect` | matching `on_disconnected()` |
-| `app gatt read <char>` | ESS/uptime GATT read callbacks (`temp`, `humidity`, `pressure`, `co2`, `tvoc`, `uptime`, `battery`) |
+| `app gatt read <char>` | ESS/uptime GATT read callbacks (`temp`, `humidity`, `pressure`, `uptime`, `battery`) |
 | `app gatt ccc <char> on\|off` | ESS CCC changed handlers |
-| `app gatt poll [n] [ms]` | temp, humidity, pressure, battery, co2, tvoc |
+| `app gatt poll [n] [ms]` | temp, humidity, pressure, battery |
 | `app sm status` | armed flag, connection count, cached samples |
 | `app ccs811 status` | idle / BLE-connected / mode / conditioning |
 | `app ess status` | encoded cache, `value_known`, CCC flags |

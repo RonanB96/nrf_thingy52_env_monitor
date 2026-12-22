@@ -108,7 +108,7 @@ def assert_poll_after_connect(shell: object) -> None:
     try:
         poll = command_text(shell, "app gatt poll", timeout=POLL_TIMEOUT_S)
         names = {read.name for read in parse_wire_reads(poll)}
-        assert names == {"temp", "humidity", "pressure", "co2", "tvoc"}
+        assert names == {"temp", "humidity", "pressure"}
         level, _charging = parse_battery(poll)
         assert 0 <= level <= 100
 

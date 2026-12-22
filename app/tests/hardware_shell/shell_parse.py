@@ -9,7 +9,7 @@ SM_STATUS_RE = re.compile(r"armed=(yes|no) count=(\d+)")
 CONNECT_RE = re.compile(r"simulated GATT connect \(count=(\d+)\)")
 DISCONNECT_RE = re.compile(r"simulated GATT disconnect \(count=(\d+)\)")
 WIRE_RE = re.compile(
-    r"^(temp|humidity|pressure|co2|tvoc) wire \[(\d+)\]: ([0-9a-fA-F ]+)$",
+    r"^(temp|humidity|pressure) wire \[(\d+)\]: ([0-9a-fA-F ]+)$",
     re.MULTILINE,
 )
 CCS811_RE = re.compile(
@@ -17,19 +17,17 @@ CCS811_RE = re.compile(
     r"await_1s=(yes|no) mode=(-?\d+) cond_ms=(\d+)"
 )
 CCC_RE = re.compile(
-    r"^(temp|humidity|pressure|co2|tvoc) CCC notify (on|off)$",
+    r"^(temp|humidity|pressure) CCC notify (on|off)$",
     re.MULTILINE,
 )
 ESS_STATUS_RE = re.compile(
-    r"^(temp|humidity|pressure|co2|tvoc) known=(yes|no) notify=(yes|no) value=(-?\d+)$",
+    r"^(temp|humidity|pressure) known=(yes|no) notify=(yes|no) value=(-?\d+)$",
     re.MULTILINE,
 )
 BATTERY_RE = re.compile(r"battery cache: (\d+)% charging=(yes|no)")
-DECODED_TEMP_RE = re.compile(r"decoded: (-?\d+) \((-?\d+\.\d+) C\)")
-DECODED_HUM_RE = re.compile(r"decoded: (\d+) \((\d+\.\d+) %\)")
-DECODED_PRESS_RE = re.compile(r"decoded: (\d+) \((\d+\.\d+) hPa\)")
-DECODED_CO2_RE = re.compile(r"decoded: (0xFFFF \(unknown\)|(\d+) ppm)")
-DECODED_TVOC_RE = re.compile(r"decoded: (0xFFFF \(unknown\)|(\d+) ppb)")
+DECODED_TEMP_RE = re.compile(r"decoded: (-?\d+\.\d+) C")
+DECODED_HUM_RE = re.compile(r"decoded: (\d+\.\d+) %")
+DECODED_PRESS_RE = re.compile(r"decoded: (\d+\.\d+) Pa \((\d+\.\d+) hPa\)")
 UPTIME_RE = re.compile(r"decoded: (\d+) s")
 UNKNOWN_CHAR_RE = re.compile(r"unknown characteristic")
 
@@ -144,14 +142,14 @@ def parse_decoded_temp_c(text: str) -> float:
     match = DECODED_TEMP_RE.search(text)
     if match is None:
         raise ValueError(f"decoded temperature not found in: {text!r}")
-    return float(match.group(2))
+    return float(match.group(1))
 
 
 def parse_decoded_humidity_pct(text: str) -> float:
     match = DECODED_HUM_RE.search(text)
     if match is None:
         raise ValueError(f"decoded humidity not found in: {text!r}")
-    return float(match.group(2))
+    return float(match.group(1))
 
 
 def parse_decoded_pressure_hpa(text: str) -> float:

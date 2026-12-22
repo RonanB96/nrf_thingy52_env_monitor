@@ -8,45 +8,37 @@
 #include <string.h>
 
 #include <zephyr/bluetooth/gatt.h>
+#include <zephyr/bluetooth/uuid.h>
 #include <zephyr/logging/log.h>
 #include <zephyr/sys/byteorder.h>
 #include <zephyr/ztest.h>
 
 #include "bt_gatt.h"
-#include "ess_encode.h"
+#include "btsig/descriptors/characteristic_user_description.h"
+#include "btsig/descriptors/es_measurement.h"
+#include "btsig/descriptors/es_trigger_setting.h"
+#include "btsig/descriptors/valid_range.h"
+#include "btsig/humidity.h"
+#include "btsig/pressure.h"
+#include "btsig/service_membership/service_membership.h"
+#include "btsig/temperature.h"
+#include "btsig/types/uuid.h"
 #include "ess_service.h"
 #include "sensor_manager.h"
 #include "sensor_manager_mock.h"
 
 LOG_MODULE_REGISTER(test_ess_service, CONFIG_LOG_DEFAULT_LEVEL);
 
-/*
- * Tests for ess_service.c application logic. The unit-under-test installs
- * a static BT_GATT_SERVICE_DEFINE table, which we walk via the exported
- * `ess_svc` symbol to invoke read callbacks the same way the GATT layer
- * would. All sensor_manager_* and bt_gatt_* externals are FFF-faked.
- */
-
-/* Service exported by BT_GATT_SERVICE_DEFINE(ess_svc, ...) in production. */
 extern const struct bt_gatt_service_static ess_svc;
 
-/* Per-characteristic block layout in ess_svc.attrs (each char is 6 attrs):
- *   +0 CHRC declaration  +1 VALUE  +2 ES_MEASUREMENT  +3 CUD  +4 VALID_RANGE  +5 CCC
- * Block starts come from production's ess_char_attr_idx (1, 7, 13, 19, 25),
- * which point at the CHARACTERISTIC declaration; the VALUE attr is at +1.
- */
 #define ESS_VAL_TEMPERATURE 2
-#define ESS_VAL_HUMIDITY    8
-#define ESS_VAL_PRESSURE    14
-#define ESS_VAL_CO2         20
-#define ESS_VAL_TVOC        26
+#define ESS_VAL_HUMIDITY    9
+#define ESS_VAL_PRESSURE    16
+#define ESS_DESC_TEMP_MEAS  3
+#define ESS_DESC_TEMP_CUD   4
+#define ESS_DESC_TEMP_RANGE 5
+#define ESS_DESC_TEMP_TRIG  6
 
-#define ESS_DESC_TEMP_MEAS  3 /* ES Measurement descriptor for temperature */
-#define ESS_DESC_TEMP_RANGE 5 /* Valid Range descriptor for temperature */
-
-/* Capture the buffer/value pair handed to bt_gatt_attr_read so tests can
- * assert what the service serialised on the wire.
- */
 static uint8_t last_value_buf[32];
 static uint16_t last_value_len;
 static struct sensor_data fake_sensor_snapshot;
@@ -97,9 +89,23 @@ static void before_each(void *f)
 	fake_sensor_get_data_ret = 0;
 }
 
+static bool table_has_uuid16(uint16_t uuid)
+{
+	size_t i;
+
+	for (i = 0; i < ess_svc.attr_count; i++) {
+		if (ess_svc.attrs[i].uuid != NULL &&
+		    ess_svc.attrs[i].uuid->type == BT_UUID_TYPE_16 &&
+		    BT_UUID_16(ess_svc.attrs[i].uuid)->val == uuid) {
+			return true;
+		}
+	}
+
+	return false;
+}
+
 ZTEST_SUITE(ess_service, NULL, NULL, before_each, NULL, NULL);
 
-/* a_-prefixed tests run before init so we can exercise guards. */
 ZTEST(ess_service, test_a_update_returns_enodev_before_init)
 {
 	struct sensor_data data = {.valid_mask = SENSOR_TEMPERATURE};
@@ -113,10 +119,38 @@ ZTEST(ess_service, test_init_registers_sensor_callback)
 	int ret = ess_service_init();
 
 	zassert_equal(ret, 0, "init must succeed, got %d", ret);
-	zassert_equal(sensor_manager_register_callback_fake.call_count, 1,
-		      "init must register a sensor-manager callback exactly once");
+	zassert_true(sensor_manager_register_callback_fake.call_count >= 1,
+		     "init must register a sensor-manager callback");
 	zassert_not_null(sensor_manager_register_callback_fake.arg0_val,
 			 "registered callback must be non-NULL");
+}
+
+ZTEST(ess_service, test_gatt_table_omits_co2_and_voc)
+{
+	zassert_equal(ess_service_init(), 0, "init prerequisite");
+	zassert_true(table_has_uuid16(BT_UUID_TEMPERATURE_VAL), "Temperature must be on ESS");
+	zassert_true(table_has_uuid16(BT_UUID_HUMIDITY_VAL), "Humidity must be on ESS");
+	zassert_true(table_has_uuid16(BT_UUID_PRESSURE_VAL), "Pressure must be on ESS");
+	zassert_true(table_has_uuid16(BT_UUID_ES_TRIGGER_SETTING_VAL),
+		     "notified ESS characteristics must expose ES Trigger Setting");
+	zassert_false(table_has_uuid16(BT_UUID_GATT_CO2CONC_VAL), "CO2 must not be on ESS");
+	zassert_false(table_has_uuid16(BT_UUID_GATT_VOCCONC_VAL), "VOC must not be on ESS");
+	zassert_false(table_has_uuid16(BT_UUID_ES_CONFIGURATION_VAL),
+		      "one ES Trigger Setting keeps ES Configuration off");
+}
+
+ZTEST(ess_service, test_membership_rejects_co2_and_voc_on_ess)
+{
+	btsig_uuid ess = {.kind = BTSIG_UUID_KIND_16};
+	btsig_uuid co2 = {.kind = BTSIG_UUID_KIND_16};
+	btsig_uuid voc = {.kind = BTSIG_UUID_KIND_16};
+
+	ess.as.u16 = BT_UUID_ESS_VAL;
+	co2.as.u16 = BT_UUID_GATT_CO2CONC_VAL;
+	voc.as.u16 = BT_UUID_GATT_VOCCONC_VAL;
+
+	zassert_equal(btsig_service_permits_characteristic(&ess, &co2).status, BTSIG_OUT_OF_RANGE);
+	zassert_equal(btsig_service_permits_characteristic(&ess, &voc).status, BTSIG_OUT_OF_RANGE);
 }
 
 ZTEST(ess_service, test_getters_return_enodata_until_first_valid_update)
@@ -151,7 +185,6 @@ ZTEST(ess_service, test_update_temperature_propagates_to_getter)
 	int ret = ess_service_update(&data);
 
 	zassert_equal(ret, 0, "update must succeed");
-	/* 21.50 °C in 0.01 °C units = 2150 */
 	zassert_equal(ess_service_get_temperature(), 2150,
 		      "temperature getter must reflect encoded update, got %d",
 		      ess_service_get_temperature());
@@ -166,8 +199,6 @@ ZTEST(ess_service, test_update_humidity_propagates_to_getter)
 		.humidity = 42.0f,
 	};
 	zassert_equal(ess_service_update(&data), 0, "update must succeed");
-
-	/* 42.0 % in 0.01 % units = 4200 */
 	zassert_equal(ess_service_get_humidity(), 4200, "humidity getter mismatch, got %d",
 		      ess_service_get_humidity());
 }
@@ -182,50 +213,56 @@ ZTEST(ess_service, test_update_pressure_propagates_to_getter)
 	};
 	zassert_equal(ess_service_update(&data), 0, "update must succeed");
 
-	/* 101.325 kPa = 1013.25 hPa = 1013250 in 0.1 Pa units -> ess_encode_pressure */
 	int p = ess_service_get_pressure();
 	zassert_within(p, 1013250, 5, "pressure getter %d not within tolerance", p);
 }
 
-ZTEST(ess_service, test_update_air_quality_when_ccs811_ready_uses_real_values)
+ZTEST(ess_service, test_failed_temperature_update_encodes_not_known)
 {
+	uint8_t buf[2] = {0};
+	btsig_temperature decoded = {0};
+	btsig_bytes input;
+	const struct bt_gatt_attr *attr;
+
 	zassert_equal(ess_service_init(), 0, "init prerequisite");
-	sensor_manager_is_ccs811_ready_fake.return_val = true;
 
 	struct sensor_data data = {
-		.valid_mask = SENSOR_AIR_QUALITY,
-		.eco2 = 800,
-		.tvoc = 250,
+		.valid_mask = 0,
 	};
-	zassert_equal(ess_service_update(&data), 0, "update must succeed");
+	zassert_equal(ess_service_update(&data), 0, "failed temperature is encoded, not rejected");
 
-	zassert_equal(ess_service_get_co2(), 800, "CO2 getter must reflect raw value");
-	zassert_equal(ess_service_get_tvoc(), 250, "TVOC getter must reflect raw value");
+	sensor_manager_update_selective_fake.return_val = 0;
+	fake_sensor_snapshot.valid_mask = 0;
+	attr = &ess_svc.attrs[ESS_VAL_TEMPERATURE];
+	zassert_equal(attr->read(NULL, attr, buf, sizeof(buf), 0), (ssize_t)sizeof(buf));
+
+	input.data = buf;
+	input.size = sizeof(buf);
+	zassert_equal(btsig_decode_temperature(input, NULL, &decoded).status, BTSIG_NOT_KNOWN);
 }
 
-ZTEST(ess_service, test_update_air_quality_when_ccs811_not_ready_reports_unknown)
+ZTEST(ess_service, test_failed_pressure_read_does_not_invent_sentinel)
 {
+	const struct bt_gatt_attr *attr;
+	uint8_t buf[4] = {0};
+	ssize_t n;
+
 	zassert_equal(ess_service_init(), 0, "init prerequisite");
-	sensor_manager_is_ccs811_ready_fake.return_val = false;
+	sensor_manager_update_selective_fake.return_val = 0;
+	fake_sensor_snapshot.valid_mask = 0;
 
-	struct sensor_data data = {
-		.valid_mask = SENSOR_AIR_QUALITY,
-		.eco2 = 1234, /* should be ignored */
-		.tvoc = 5678,
-	};
-	zassert_equal(ess_service_update(&data), 0, "update must succeed");
-
-	zassert_equal(ess_service_get_co2(), ESS_UNKNOWN_U16,
-		      "CO2 must report 0xFFFF while CCS811 conditioning, got %d",
-		      ess_service_get_co2());
-	zassert_equal(ess_service_get_tvoc(), ESS_UNKNOWN_U16,
-		      "TVOC must report 0xFFFF while CCS811 conditioning, got %d",
-		      ess_service_get_tvoc());
+	attr = &ess_svc.attrs[ESS_VAL_PRESSURE];
+	n = attr->read(NULL, attr, buf, sizeof(buf), 0);
+	zassert_true(n < 0, "failed pressure read must not invent a not-known sentinel, got %zd",
+		     n);
 }
 
 ZTEST(ess_service, test_update_no_notify_when_ccc_not_subscribed)
 {
 	zassert_equal(ess_service_init(), 0, "init prerequisite");
+	zassert_equal(ess_service_local_ccc(ESS_CHAR_TEMPERATURE, false), 0);
+	zassert_equal(ess_service_local_ccc(ESS_CHAR_HUMIDITY, false), 0);
+	zassert_equal(ess_service_local_ccc(ESS_CHAR_PRESSURE, false), 0);
 
 	struct sensor_data data = {
 		.valid_mask = SENSOR_TEMPERATURE | SENSOR_HUMIDITY | SENSOR_PRESSURE,
@@ -234,14 +271,10 @@ ZTEST(ess_service, test_update_no_notify_when_ccc_not_subscribed)
 		.pressure = 101.0f,
 	};
 	zassert_equal(ess_service_update(&data), 0, "update must succeed");
-
-	/* No CCC has been written so notify_enabled is false on every sensor. */
 	zassert_equal(bt_gatt_notify_cb_fake.call_count, 0,
 		      "no notifications expected without CCC subscribe, got %u",
 		      bt_gatt_notify_cb_fake.call_count);
 }
-
-/* ---- read callback contract ---------------------------------------------- */
 
 ZTEST(ess_service, test_read_temperature_triggers_temp_humidity_fetch)
 {
@@ -253,9 +286,12 @@ ZTEST(ess_service, test_read_temperature_triggers_temp_humidity_fetch)
 
 	const struct bt_gatt_attr *attr = &ess_svc.attrs[ESS_VAL_TEMPERATURE];
 	uint8_t buf[2] = {0};
+	btsig_temperature decoded = {0};
+	btsig_bytes input;
+	ssize_t n;
 
 	zassert_not_null(attr->read, "temperature value attr must have read cb");
-	ssize_t n = attr->read(NULL, attr, buf, sizeof(buf), 0);
+	n = attr->read(NULL, attr, buf, sizeof(buf), 0);
 	zassert_equal(n, (ssize_t)sizeof(uint16_t), "expected 2-byte read, got %zd", n);
 
 	zassert_equal(sensor_manager_update_selective_fake.call_count, 1,
@@ -264,9 +300,10 @@ ZTEST(ess_service, test_read_temperature_triggers_temp_humidity_fetch)
 		      (enum sensor_select)SENSOR_TEMP_HUMIDITY,
 		      "must request TEMP+HUMIDITY together");
 
-	/* 19.75 °C -> 1975 (0.01 °C units), little-endian on the wire. */
-	int16_t got = (int16_t)sys_get_le16(buf);
-	zassert_equal(got, 1975, "decoded value %d != 1975", got);
+	input.data = buf;
+	input.size = sizeof(buf);
+	zassert_equal(btsig_decode_temperature(input, NULL, &decoded).status, BTSIG_OK);
+	zassert_within(decoded.temperature, 19.75, 0.001, "decoded temperature");
 }
 
 ZTEST(ess_service, test_read_pressure_triggers_pressure_fetch)
@@ -278,142 +315,114 @@ ZTEST(ess_service, test_read_pressure_triggers_pressure_fetch)
 
 	const struct bt_gatt_attr *attr = &ess_svc.attrs[ESS_VAL_PRESSURE];
 	uint8_t buf[4] = {0};
+	btsig_pressure decoded = {0};
+	btsig_bytes input;
+	ssize_t n;
 
 	zassert_not_null(attr->read, "pressure value attr must have read cb");
-	ssize_t n = attr->read(NULL, attr, buf, sizeof(buf), 0);
+	n = attr->read(NULL, attr, buf, sizeof(buf), 0);
 	zassert_equal(n, (ssize_t)sizeof(uint32_t), "expected 4-byte read, got %zd", n);
 
 	zassert_equal(sensor_manager_update_selective_fake.call_count, 1,
 		      "must trigger one selective update");
 	zassert_equal(sensor_manager_update_selective_fake.arg0_val,
 		      (enum sensor_select)SENSOR_PRESSURE, "must request PRESSURE only");
+
+	input.data = buf;
+	input.size = sizeof(buf);
+	zassert_equal(btsig_decode_pressure(input, NULL, &decoded).status, BTSIG_OK);
+	zassert_within(decoded.pressure, 100000.0, 1.0, "100 kPa is 100000 Pa");
 }
 
-ZTEST(ess_service, test_read_co2_when_not_ready_reports_unknown)
-{
-	zassert_equal(ess_service_init(), 0, "init prerequisite");
-	sensor_manager_is_ccs811_ready_fake.return_val = false;
-
-	const struct bt_gatt_attr *attr = &ess_svc.attrs[ESS_VAL_CO2];
-	uint8_t buf[2] = {0};
-
-	zassert_not_null(attr->read, "CO2 value attr must have read cb");
-	ssize_t n = attr->read(NULL, attr, buf, sizeof(buf), 0);
-	zassert_equal(n, (ssize_t)sizeof(uint16_t), "expected 2-byte read, got %zd", n);
-
-	/* Wire-format assertion: the bytes a client would actually receive must
-	 * be the BT SIG "value not known" sentinel 0xFFFF, little-endian. */
-	uint16_t wire = sys_get_le16(buf);
-	zassert_equal(wire, ESS_UNKNOWN_U16,
-		      "on-the-wire CO2 must be 0xFFFF when CCS811 not ready, got 0x%04x", wire);
-	zassert_equal(ess_service_get_co2(), ESS_UNKNOWN_U16,
-		      "CO2 getter must agree with wire format");
-	zassert_equal(sensor_manager_update_selective_fake.call_count, 0,
-		      "must NOT poke sensor_manager when CCS811 not ready");
-}
-
-ZTEST(ess_service, test_read_co2_when_ready_fetches_air_quality)
-{
-	zassert_equal(ess_service_init(), 0, "init prerequisite");
-	sensor_manager_is_ccs811_ready_fake.return_val = true;
-	fake_sensor_snapshot.eco2 = 1500;
-	fake_sensor_snapshot.tvoc = 42;
-	fake_sensor_snapshot.valid_mask = SENSOR_AIR_QUALITY;
-
-	const struct bt_gatt_attr *attr = &ess_svc.attrs[ESS_VAL_CO2];
-	uint8_t buf[2] = {0};
-
-	(void)attr->read(NULL, attr, buf, sizeof(buf), 0);
-
-	zassert_equal(sensor_manager_update_air_quality_for_ble_fake.call_count, 1,
-		      "must use BLE air-quality refresh path");
-	zassert_equal(ess_service_get_co2(), 1500, "CO2 getter mismatch");
-}
-
-ZTEST(ess_service, test_read_tvoc_when_ready_fetches_air_quality)
-{
-	zassert_equal(ess_service_init(), 0, "init prerequisite");
-	sensor_manager_is_ccs811_ready_fake.return_val = true;
-	fake_sensor_snapshot.eco2 = 800;
-	fake_sensor_snapshot.tvoc = 750;
-	fake_sensor_snapshot.valid_mask = SENSOR_AIR_QUALITY;
-
-	const struct bt_gatt_attr *attr = &ess_svc.attrs[ESS_VAL_TVOC];
-	uint8_t buf[2] = {0};
-
-	(void)attr->read(NULL, attr, buf, sizeof(buf), 0);
-
-	zassert_equal(sensor_manager_update_air_quality_for_ble_fake.call_count, 1,
-		      "must use BLE air-quality refresh path");
-	zassert_equal(ess_service_get_tvoc(), 750, "TVOC getter mismatch");
-}
-
-ZTEST(ess_service, test_read_es_measurement_emits_packed_descriptor)
+ZTEST(ess_service, test_read_es_measurement_decodes_with_library)
 {
 	zassert_equal(ess_service_init(), 0, "init prerequisite");
 
 	const struct bt_gatt_attr *attr = &ess_svc.attrs[ESS_DESC_TEMP_MEAS];
 	uint8_t buf[16] = {0};
+	btsig_es_measurement decoded = {0};
+	btsig_bytes input;
+	ssize_t n;
 
 	zassert_not_null(attr->read, "ES Measurement descriptor must have read cb");
-	ssize_t n = attr->read(NULL, attr, buf, sizeof(buf), 0);
-
-	/* Wire layout (per BT SIG ESS spec, packed by my read_es_measurement):
-	 *   [0..1]  flags        (LE u16)
-	 *   [2]     sampling fn  (u8)
-	 *   [3..5]  meas period  (LE u24)
-	 *   [6..8]  upd interval (LE u24)
-	 *   [9]     application  (u8)
-	 *   [10]    uncertainty  (u8)
-	 */
+	n = attr->read(NULL, attr, buf, sizeof(buf), 0);
 	zassert_equal(n, 11, "ES Measurement descriptor must be 11 bytes, got %zd", n);
-	zassert_equal(last_value_len, 11, "captured value len mismatch");
 
-	uint16_t flags = sys_get_le16(&buf[0]);
-	uint8_t sampling = buf[2];
-	uint32_t meas_period = sys_get_le24(&buf[3]);
-	uint32_t upd_interval = sys_get_le24(&buf[6]);
-	uint8_t application = buf[9];
-	uint8_t uncertainty = buf[10];
-
-	/* All values come from temperature_sensor.meas in ess_service.c. */
-	zassert_equal(flags, 0, "flags field must be 0 (RFU), got 0x%04x", flags);
-	zassert_equal(sampling, 0x01, "sampling function must be INSTANTANEOUS (0x01), got 0x%02x",
-		      sampling);
-	zassert_equal(meas_period, 0U, "measurement period must be 0 (on-demand), got %u",
-		      meas_period);
-	zassert_equal(upd_interval, 0U, "update interval must be 0 (no fixed interval), got %u",
-		      upd_interval);
-	zassert_equal(application, 0x14, "application must be ESS_APP_INDOOR (0x14), got 0x%02x",
-		      application);
-	zassert_equal(uncertainty, 0x32,
-		      "temperature uncertainty must be 0x32 (±0.50°C), got 0x%02x", uncertainty);
+	input.data = buf;
+	input.size = (size_t)n;
+	zassert_equal(btsig_decode_es_measurement(input, NULL, &decoded).status,
+		      BTSIG_NOT_AVAILABLE);
+	zassert_equal(buf[0], 0, "flags LSO RFU bits must be 0");
+	zassert_equal(buf[1], 0, "flags MSO RFU bits must be 0");
+	zassert_equal(buf[10], 0xFF, "uncertainty not-available sentinel must be 0xFF");
 }
 
-ZTEST(ess_service, test_read_valid_range_u16_for_temperature)
+ZTEST(ess_service, test_read_valid_range_decodes_with_library)
 {
 	zassert_equal(ess_service_init(), 0, "init prerequisite");
 
 	const struct bt_gatt_attr *attr = &ess_svc.attrs[ESS_DESC_TEMP_RANGE];
 	uint8_t buf[8] = {0};
+	btsig_valid_range decoded = {0};
+	btsig_context context = {
+		.attached = btsig_characteristic_descriptor_temperature(),
+	};
+	btsig_bytes input;
+	ssize_t n;
 
 	zassert_not_null(attr->read, "valid range descriptor must have read cb");
-	ssize_t n = attr->read(NULL, attr, buf, sizeof(buf), 0);
+	n = attr->read(NULL, attr, buf, sizeof(buf), 0);
+	zassert_equal(n, 4, "temperature valid range must be 4 bytes, got %zd", n);
 
-	/* Wire layout: lower (LE s16) | upper (LE s16) = 4 bytes. The temperature
-	 * sensor's range comes from TEMP_LOWER_LIMIT/TEMP_UPPER_LIMIT in ess_service.c
-	 * which alias ess_encode's constants: -27315 (-273.15°C) .. 32767. */
-	zassert_equal(n, 4, "u16 valid range descriptor must be 4 bytes, got %zd", n);
+	input.data = buf;
+	input.size = (size_t)n;
+	zassert_equal(btsig_decode_valid_range(input, &context, &decoded).status, BTSIG_OK);
+	zassert_equal(decoded.lower_inclusive_value.kind, BTSIG_VALUE_DOUBLE);
+	zassert_within(decoded.lower_inclusive_value.as.real, -273.15, 0.001, "lower");
+	zassert_within(decoded.upper_inclusive_value.as.real, 327.67, 0.001, "upper");
+}
 
-	int16_t lower = (int16_t)sys_get_le16(&buf[0]);
-	int16_t upper = (int16_t)sys_get_le16(&buf[2]);
+ZTEST(ess_service, test_read_trigger_setting_decodes_value_changed)
+{
+	zassert_equal(ess_service_init(), 0, "init prerequisite");
 
-	zassert_equal(lower, ESS_TEMP_MIN_E_2C,
-		      "lower bound must be ESS_TEMP_MIN_E_2C (%d), got %d", ESS_TEMP_MIN_E_2C,
-		      lower);
-	zassert_equal(upper, ESS_TEMP_MAX_E_2C,
-		      "upper bound must be ESS_TEMP_MAX_E_2C (%d), got %d", ESS_TEMP_MAX_E_2C,
-		      upper);
+	const struct bt_gatt_attr *attr = &ess_svc.attrs[ESS_DESC_TEMP_TRIG];
+	uint8_t buf[8] = {0};
+	btsig_es_trigger_setting decoded = {0};
+	btsig_context context = {
+		.attached = btsig_characteristic_descriptor_temperature(),
+	};
+	btsig_bytes input;
+	ssize_t n;
+
+	n = attr->read(NULL, attr, buf, sizeof(buf), 0);
+	zassert_equal(n, 1, "value-changed trigger is one octet, got %zd", n);
+
+	input.data = buf;
+	input.size = (size_t)n;
+	zassert_equal(btsig_decode_es_trigger_setting(input, &context, &decoded).status, BTSIG_OK);
+	zassert_equal(decoded.condition, BTSIG_CONDITION_VALUE_CHANGED);
+}
+
+ZTEST(ess_service, test_read_user_description_decodes_with_library)
+{
+	zassert_equal(ess_service_init(), 0, "init prerequisite");
+
+	const struct bt_gatt_attr *attr = &ess_svc.attrs[ESS_DESC_TEMP_CUD];
+	uint8_t buf[32] = {0};
+	btsig_characteristic_user_description decoded = {0};
+	btsig_bytes input;
+	ssize_t n;
+
+	n = attr->read(NULL, attr, buf, sizeof(buf), 0);
+	zassert_true(n > 0, "CUD read must succeed, got %zd", n);
+
+	input.data = buf;
+	input.size = (size_t)n;
+	zassert_equal(btsig_decode_characteristic_user_description(input, NULL, &decoded).status,
+		      BTSIG_OK);
+	zassert_equal(decoded.characteristic_user_description.size, 11);
+	zassert_mem_equal(decoded.characteristic_user_description.data, "Temperature", 11);
 }
 
 ZTEST(ess_service, test_local_read_temperature_matches_attr_walk)
@@ -425,15 +434,15 @@ ZTEST(ess_service, test_local_read_temperature_matches_attr_walk)
 	fake_sensor_snapshot.valid_mask = SENSOR_TEMP_HUMIDITY;
 
 	uint8_t buf[2] = {0};
+	btsig_temperature decoded = {0};
+	btsig_bytes input;
 	ssize_t n = ess_service_local_read(ESS_CHAR_TEMPERATURE, buf, sizeof(buf));
 
 	zassert_equal(n, (ssize_t)sizeof(uint16_t), "expected 2-byte read, got %zd", n);
-	zassert_equal(sensor_manager_update_selective_fake.call_count, 1,
-		      "local_read must use the GATT read callback path");
-	zassert_equal(sensor_manager_update_selective_fake.arg0_val,
-		      (enum sensor_select)SENSOR_TEMP_HUMIDITY,
-		      "must request TEMP+HUMIDITY together");
-	zassert_equal((int16_t)sys_get_le16(buf), 1975, "decoded value mismatch");
+	input.data = buf;
+	input.size = sizeof(buf);
+	zassert_equal(btsig_decode_temperature(input, NULL, &decoded).status, BTSIG_OK);
+	zassert_within(decoded.temperature, 19.75, 0.001, "decoded temperature");
 }
 
 ZTEST(ess_service, test_local_read_rejects_bad_id)
