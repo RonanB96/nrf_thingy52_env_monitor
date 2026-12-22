@@ -106,6 +106,16 @@ int ble_battery_service_set_fault(bool fault_present);
  */
 int ble_battery_service_set_service_required(bool required);
 
+/**
+ * @brief Invoke the Battery Level or Battery Level Status CCC handler.
+ *
+ * @param status_characteristic True for Battery Level Status, false for Battery Level
+ * @param notify True to enable notifications
+ *
+ * @return 0 on success, negative error code on failure
+ */
+int ble_battery_service_local_ccc(bool status_characteristic, bool notify);
+
 #ifdef __cplusplus
 }
 #endif
