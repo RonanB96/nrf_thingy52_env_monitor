@@ -30,9 +30,18 @@
 #include "btsig/service_data/environmental_sensing_service_data.h"
 #include "mock_ble.h"
 
-#define TEST_AD_ENTRY_CAPACITY 8U
-#define TEST_AD_SCRATCH_SIZE   4096U
-#define TEST_FLAGS_RFU_MASK    0xE0U
+#define TEST_AD_ENTRY_CAPACITY   8U
+#define TEST_AD_SCRATCH_SIZE     4096U
+#define TEST_FLAGS_RFU_MASK      0xE0U
+#define TEST_INDEX_RECENT_A      0x0004U
+#define TEST_INDEX_RECENT_B      0x0001U
+#define TEST_INDEX_RECENT_C      0x0002U
+#define TEST_INDEX_CURRENT       0x0003U
+#define TEST_INDEX_FRESH         0x00AAU
+#define TEST_OLD_FALLBACK_TRIES  8U
+#define TEST_COLLISION_DRAWS     (TEST_OLD_FALLBACK_TRIES + 1U)
+#define TEST_HISTORY_UPDATES     3U
+#define TEST_RAND_SEQ_CAPACITY   32U
 
 static struct ble_sensor_data fake_sensor_data = {
 	.temperature = 2050,
@@ -316,6 +325,71 @@ ZTEST(ble_advertiser, test_change_index_changes_when_notification_pending)
 	zassert_true(after.have_service_data, "ESS Service Data missing after notification");
 	zassert_not_equal(after.change_index, before.change_index,
 			  "Change Index must change when a notification is pending");
+}
+
+static void fill_collision_rand_seq(uint32_t *seq, size_t seq_capacity, size_t *seq_len)
+{
+	size_t i;
+	size_t n = 0;
+	const uint32_t collisions[] = {
+		TEST_INDEX_CURRENT,
+		TEST_INDEX_RECENT_A,
+		TEST_INDEX_RECENT_B,
+		TEST_INDEX_RECENT_C,
+	};
+
+	zassert_true(seq_capacity >= (1U + TEST_HISTORY_UPDATES + TEST_COLLISION_DRAWS + 1U),
+		     "rand sequence buffer too small");
+
+	seq[n++] = TEST_INDEX_RECENT_A;
+	seq[n++] = TEST_INDEX_RECENT_B;
+	seq[n++] = TEST_INDEX_RECENT_C;
+	seq[n++] = TEST_INDEX_CURRENT;
+	for (i = 0; i < TEST_COLLISION_DRAWS; i++) {
+		seq[n++] = collisions[i % ARRAY_SIZE(collisions)];
+	}
+	seq[n++] = TEST_INDEX_FRESH;
+	*seq_len = n;
+}
+
+static void assert_index_not_recent(uint16_t change_index)
+{
+	zassert_not_equal(change_index, TEST_INDEX_CURRENT, "result is the current index");
+	zassert_not_equal(change_index, TEST_INDEX_RECENT_A, "result was recently used");
+	zassert_not_equal(change_index, TEST_INDEX_RECENT_B, "result was recently used");
+	zassert_not_equal(change_index, TEST_INDEX_RECENT_C, "result was recently used");
+}
+
+ZTEST(ble_advertiser, test_change_index_keeps_drawing_after_collisions)
+{
+	struct parsed_ad parsed;
+	uint32_t seq[TEST_RAND_SEQ_CAPACITY];
+	size_t seq_len = 0;
+	uint16_t increment;
+	uint8_t i;
+
+	fill_collision_rand_seq(seq, ARRAY_SIZE(seq), &seq_len);
+	mock_rand_set_seq(seq, seq_len);
+
+	zassert_ok(ble_advertiser_init(), "init");
+	zassert_ok(ble_advertiser_start(&fake_sensor_data), "start");
+	for (i = 0; i < TEST_HISTORY_UPDATES; i++) {
+		ble_advertiser_on_ess_notification_pending();
+	}
+
+	increment = (uint16_t)(TEST_INDEX_CURRENT + 1U);
+	ble_advertiser_on_ess_notification_pending();
+	parse_advertising(&parsed, true);
+
+	zassert_true(parsed.have_service_data, "ESS Service Data missing after collisions");
+	zassert_not_equal(parsed.change_index, increment,
+			  "Change Index must not fall back to increment");
+	assert_index_not_recent(parsed.change_index);
+	zassert_equal(parsed.change_index, TEST_INDEX_FRESH,
+		      "Change Index should be the first unused draw after collisions");
+	zassert_equal(z_impl_sys_rand_get_fake.call_count, seq_len,
+		      "must keep drawing past the old eight-try cap, got %u",
+		      (unsigned)z_impl_sys_rand_get_fake.call_count);
 }
 
 ZTEST_SUITE(ble_advertiser, NULL, NULL, test_setup, NULL, NULL);

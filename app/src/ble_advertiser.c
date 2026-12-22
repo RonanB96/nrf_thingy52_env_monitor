@@ -43,7 +43,6 @@ LOG_MODULE_REGISTER(ble_advertiser, CONFIG_LOG_DEFAULT_LEVEL);
 #define BLE_UUID16_IDX_DIS       2U
 #define BLE_ESS_REMAINDER_OCTETS 2U
 #define BLE_CHANGE_INDEX_HISTORY 4U
-#define BLE_CHANGE_INDEX_TRIES   8U
 /* Named Flags bits occupy 0..4; bits 5..7 of the first octet are RFU. */
 #define BLE_FLAGS_ASSIGNED_MASK  0x1FU
 
@@ -171,6 +170,11 @@ static bool change_index_recently_used(uint16_t candidate)
 	return false;
 }
 
+static bool change_index_is_available(uint16_t candidate)
+{
+	return (candidate != ess_change_index) && !change_index_recently_used(candidate);
+}
+
 static void remember_change_index(uint16_t value)
 {
 	uint8_t i;
@@ -189,18 +193,16 @@ static void remember_change_index(uint16_t value)
 
 static uint16_t next_change_index(void)
 {
-	uint8_t attempt;
 	uint16_t candidate;
 
-	for (attempt = 0; attempt < BLE_CHANGE_INDEX_TRIES; attempt++) {
+	/* ESP 1.0.1 §5.1.4: any two-octet pseudo-random value that has not
+	 * been recently used. Keep drawing; do not fall back to increment.
+	 */
+	do {
 		candidate = (uint16_t)sys_rand32_get();
-		if (!change_index_recently_used(candidate) && candidate != ess_change_index) {
-			return candidate;
-		}
-	}
+	} while (!change_index_is_available(candidate));
 
-	/* Guarantee a change if the generator keeps colliding. */
-	return (uint16_t)(ess_change_index + 1U);
+	return candidate;
 }
 
 static int encode_ess_service_data(void)

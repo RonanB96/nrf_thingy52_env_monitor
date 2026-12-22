@@ -12,9 +12,18 @@
 #include <zephyr/bluetooth/conn.h>
 #include <zephyr/drivers/hwinfo.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <string.h>
 
 #include "mock_ble.h"
+
+#define MOCK_RAND_SEQ_CAPACITY 32U
+#define MOCK_RAND_AUTO_START   1U
+
+static uint32_t mock_rand_seq[MOCK_RAND_SEQ_CAPACITY];
+static size_t mock_rand_seq_len;
+static size_t mock_rand_seq_pos;
+static uint32_t mock_rand_auto;
 
 DEFINE_FAKE_VALUE_FUNC(int, bt_enable, bt_ready_cb_t);
 DEFINE_FAKE_VALUE_FUNC(int, bt_le_adv_start, const struct bt_le_adv_param *, const struct bt_data *,
@@ -58,6 +67,50 @@ DEFINE_FAKE_VALUE_FUNC(int, bt_id_create, bt_addr_le_t *, uint8_t *);
  * to z_impl_hwinfo_get_device_id. Fake the impl symbol.
  */
 DEFINE_FAKE_VALUE_FUNC(ssize_t, z_impl_hwinfo_get_device_id, uint8_t *, size_t);
+DEFINE_FAKE_VOID_FUNC(z_impl_sys_rand_get, void *, size_t);
+
+static void mock_sys_rand_get(void *dst, size_t len)
+{
+	uint32_t value;
+	size_t copy_len;
+
+	if (dst == NULL || len == 0U) {
+		return;
+	}
+
+	if (mock_rand_seq_pos < mock_rand_seq_len) {
+		value = mock_rand_seq[mock_rand_seq_pos++];
+	} else {
+		value = mock_rand_auto++;
+	}
+
+	copy_len = (len < sizeof(value)) ? len : sizeof(value);
+	memcpy(dst, &value, copy_len);
+}
+
+void mock_rand_set_seq(const uint32_t *values, size_t count)
+{
+	size_t n = count;
+
+	if (values == NULL) {
+		mock_rand_seq_len = 0U;
+		mock_rand_seq_pos = 0U;
+		return;
+	}
+	if (n > MOCK_RAND_SEQ_CAPACITY) {
+		n = MOCK_RAND_SEQ_CAPACITY;
+	}
+	memcpy(mock_rand_seq, values, n * sizeof(uint32_t));
+	mock_rand_seq_len = n;
+	mock_rand_seq_pos = 0U;
+}
+
+static void mock_rand_reset(void)
+{
+	mock_rand_seq_len = 0U;
+	mock_rand_seq_pos = 0U;
+	mock_rand_auto = MOCK_RAND_AUTO_START;
+}
 
 /* Default custom_fake for bt_enable: invoke the ready callback synchronously
  * with err=0, mirroring the behaviour ble_advertiser.c expects.
@@ -93,8 +146,11 @@ void mock_ble_reset(void)
 	RESET_FAKE(bt_conn_cb_register);
 	RESET_FAKE(bt_id_create);
 	RESET_FAKE(z_impl_hwinfo_get_device_id);
+	RESET_FAKE(z_impl_sys_rand_get);
 
 	bt_enable_fake.custom_fake = mock_ble_enable_success;
 	bt_id_create_fake.return_val = BT_ID_DEFAULT;
 	z_impl_hwinfo_get_device_id_fake.custom_fake = mock_hwinfo_zero_id;
+	mock_rand_reset();
+	z_impl_sys_rand_get_fake.custom_fake = mock_sys_rand_get;
 }
