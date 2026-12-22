@@ -53,7 +53,8 @@ manifest:
     - name: bluetooth-sig-python
       remote: ronan
       path: modules/lib/bluetooth-sig-python
-      revision: chunk/zephyr-module
+      revision: cf3677fc59ead501032b46f8bb019379eec1d510
+      submodules: true
 
   self:
     path: app

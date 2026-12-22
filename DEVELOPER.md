@@ -53,7 +53,27 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install --upgrade pip west
 west packages pip --install
+west update
 ```
+
+### Bluetooth SIG codecs
+
+Generated `btsig` codecs are not stored in Git. After `west update`, generate them
+from the checked-out module before building firmware or running Twister:
+
+```bash
+west update
+cd modules/lib/bluetooth-sig-python
+python -m pip install --upgrade pip
+python -m pip install --group tools
+python -m tools.gss_ir.generate tools/gss_ir/characteristics.json
+python -m tools.gss_ir.emit_cpp tools/gss_ir/characteristics.json
+cd ../../..
+```
+
+`app/west.yml` sets `submodules: true` on `bluetooth-sig-python`, so `west update`
+initialises the `bluetooth_sig` specification submodule that generate requires.
+Upgrade `pip` first when `pip install --group` is unavailable.
 
 ### Per-shell environment activation
 
